@@ -1,5 +1,6 @@
 import asyncio
 import atexit
+import gc
 import bisect
 import copy
 import csv
@@ -17,6 +18,7 @@ import platform
 import random
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import threading
@@ -32,7 +34,7 @@ from urllib.parse import quote, urlparse
 import subprocess
 import sys
 
-for _mod, _pkg in (("discord", "discord.py>=2.4,<3"), ("PIL", "pillow")):
+for _mod, _pkg in (("discord", "discord.py>=2.4,<3"), ("PIL", "pillow"), ("yt_dlp", "yt-dlp"), ("nacl", "PyNaCl"), ("tzdata", "tzdata")):
     try:
         __import__(_mod)
     except ImportError:
@@ -69,6 +71,8 @@ VPN_LIST_URLS = [u for u in (os.getenv("VPN_LIST_URLS") or
                              "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt,"
                              "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/datacenter/ipv4.txt").split(",") if u.strip()]
 VPN_LIST_AUTO = os.getenv("VPN_LIST_AUTO", "1") != "0"
+# IPの地域とブラウザのタイムゾーンが食い違ったらVPN扱いにする(0で無効)
+GEO_TZ_CHECK = os.getenv("GEO_TZ_CHECK", "1") != "0"
 if DASHBOARD_URL and not re.match(r"^https?://", DASHBOARD_URL, re.I):
     DASHBOARD_URL = ("https://" if TLS_READY else "http://") + DASHBOARD_URL
 DASH_BASE = DASHBOARD_URL or WEB_URL
@@ -193,6 +197,20 @@ def deep_merge(base: dict, over: dict) -> dict:
 STORE_SAVE_DELAY = 1.5
 
 
+async def json_dump_chunked(obj, depth: int = 3, every: int = 64) -> str:
+    """大きな辞書をJSON文字列にする。一気に json.dumps するとその間BOT全体が止まる(C実装はGILを離さない)ため、
+    上位の階層を分けて直列化し、途中で何度もイベントループに制御を返す。
+    途中で別の処理がデータを書き換えても、書き換え側が save() を呼ぶので、次の保存で正しい内容に直る。"""
+    if depth <= 0 or not isinstance(obj, dict):
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    parts = []
+    for i, (k, v) in enumerate(list(obj.items())):
+        parts.append(json.dumps(str(k), ensure_ascii=False) + ":" + await json_dump_chunked(v, depth - 1, every))
+        if i % every == every - 1:
+            await asyncio.sleep(0)
+    return "{" + ",".join(parts) + "}"
+
+
 class Store:
     def __init__(self, directory: str):
         os.makedirs(directory, exist_ok=True)
@@ -265,7 +283,7 @@ class Store:
             return
         self._dirty = False
         try:
-            payload = self._dump()
+            payload = await json_dump_chunked(self.data)
             await asyncio.get_running_loop().run_in_executor(None, self._write, payload)
         except Exception:
             self._dirty = True
@@ -366,6 +384,10 @@ class AzqBot(commands.Bot):
         activity_save.start()
         remind_watch.start()
         self._lag_task = asyncio.create_task(loop_lag_monitor())
+        # 起動時に読み込んだ大量のデータ(ユーザー・株の履歴)を、ガベージコレクションの走査対象から外す。
+        # フルGCがデータ全体を舐めて数十〜数百ms止まるのを防ぐ(数が増えるほど効く)
+        gc.collect()
+        gc.freeze()
 
     async def close(self):
         t = getattr(self, "_tls_task", None)
@@ -952,6 +974,11 @@ async def punish(message: discord.Message, reason: str, heavy: bool = False, ext
 
 @bot.event
 async def on_message(message: discord.Message):
+    if message.guild and not message.author.bot and message.content.strip().lower() == ";voicetest":
+        vs = getattr(message.author, "voice", None)
+        if not vs or not vs.channel:
+            return await message.channel.send("先にボイスチャンネルに参加してください。")
+        return await _voicetest_run(message.guild, vs, message.channel.send)
     if message.guild and not message.author.bot and isinstance(message.channel, discord.TextChannel):
         record_activity(message.guild.id, message.channel.id, message.author.id, message.created_at.timestamp())
     if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
@@ -1641,7 +1668,8 @@ async def act_flush_async() -> None:
     if not act_dirty:
         return
     try:
-        payload = _act_dump()
+        act_dirty = False
+        payload = await json_dump_chunked({"v": 1, "saved": time.time(), "g": {str(g): r for g, r in act.items()}})
         await asyncio.get_running_loop().run_in_executor(None, _act_write, payload)
     except Exception:
         act_dirty = True
@@ -2760,6 +2788,7 @@ class SrvAdmStore:
         return self.data[k]
 
     def save(self) -> None:
+        self.ver = getattr(self, "ver", 0) + 1      # 変更の版番号(ランキングのキャッシュが「変わったか」の判定に使う)
         self._dirty = True
         try:
             loop = asyncio.get_running_loop()
@@ -2788,7 +2817,7 @@ class SrvAdmStore:
             return
         self._dirty = False
         try:
-            payload = self._dump()
+            payload = await json_dump_chunked(self.data)
             await asyncio.get_running_loop().run_in_executor(None, self._write, payload)
         except Exception:
             self._dirty = True
@@ -5213,6 +5242,137 @@ button:disabled:hover { background: var(--accent); border-color: var(--accent); 
 """
 
 
+# ---- IPの地域 と ブラウザのタイムゾーン の照合(食い違い = VPN扱い) ----
+_TZ_ALIAS = {
+    "Asia/Calcutta": "Asia/Kolkata", "Asia/Saigon": "Asia/Ho_Chi_Minh", "Asia/Katmandu": "Asia/Kathmandu",
+    "Asia/Rangoon": "Asia/Yangon", "Asia/Dacca": "Asia/Dhaka", "Europe/Kiev": "Europe/Kyiv",
+    "Atlantic/Faeroe": "Atlantic/Faroe", "America/Buenos_Aires": "America/Argentina/Buenos_Aires",
+    "America/Indianapolis": "America/Indiana/Indianapolis", "Pacific/Truk": "Pacific/Chuuk",
+    "Pacific/Ponape": "Pacific/Pohnpei", "Asia/Thimbu": "Asia/Thimphu", "Asia/Ujung_Pandang": "Asia/Makassar",
+}
+_TZ_ALIAS.update({v: k for k, v in list(_TZ_ALIAS.items())})
+_TZ_CC: Optional[dict] = None
+_geo_cache: dict = {}
+
+
+def _tz_country_map() -> dict:
+    """タイムゾーン名 → 属する国コードの集合(zone.tab / zone1970.tab から1回だけ作る)"""
+    global _TZ_CC
+    if _TZ_CC is not None:
+        return _TZ_CC
+    texts = []
+    dirs = []
+    try:
+        import zoneinfo
+        dirs += list(zoneinfo.TZPATH)
+    except Exception:
+        pass
+    dirs += ["/usr/share/zoneinfo", "/usr/share/lib/zoneinfo", "/usr/lib/zoneinfo"]
+    for d in dirs:
+        for fn in ("zone.tab", "zone1970.tab"):
+            try:
+                with open(os.path.join(d, fn), encoding="utf-8") as f:
+                    texts.append(f.read())
+            except OSError:
+                pass
+    try:
+        import importlib.resources as ir
+        base = ir.files("tzdata").joinpath("zoneinfo")
+        for fn in ("zone.tab", "zone1970.tab"):
+            f = base.joinpath(fn)
+            if f.is_file():
+                texts.append(f.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    m: dict = {}
+    for text in texts:
+        for line in text.splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            cols = line.split("\t")
+            if len(cols) >= 3:
+                m.setdefault(cols[2].strip(), set()).update(c for c in cols[0].split(",") if c)
+    _TZ_CC = m
+    if not m:
+        log.warning("zone.tab が見つかりません。タイムゾーンの照合はUTCオフセット比較になります(pip install tzdata を推奨)")
+    return m
+
+
+def _tz_countries(tz: str) -> set:
+    m = _tz_country_map()
+    return m.get(tz) or m.get(_TZ_ALIAS.get(tz, "")) or set()
+
+
+def _tz_offset(name: str) -> Optional[timedelta]:
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo(name)).utcoffset()
+    except Exception:
+        return None
+
+
+def cf_country(request) -> Optional[str]:
+    """Cloudflare経由のときだけ CF-IPCountry を信用する(T1 = Tor)"""
+    if CF_PROXY and _is_cf_peer(request.remote or ""):
+        v = request.headers.get("CF-IPCountry", "").strip().upper()
+        if v != "XX" and re.fullmatch(r"[A-Z]{2}", v):
+            return v
+    return None
+
+
+async def ip_geo(ip_s: str) -> Optional[dict]:
+    """IPの国コードとタイムゾーンを調べる(無料API・1時間キャッシュ)。失敗したら None"""
+    now = time.time()
+    hit = _geo_cache.get(ip_s)
+    if hit and hit[0] > now:
+        return hit[1]
+    geo = None
+    for url, kind in ((f"https://ipwho.is/{ip_s}?fields=success,country_code,timezone", "ipwho"),
+                      (f"http://ip-api.com/json/{ip_s}?fields=status,countryCode,timezone", "ipapi")):
+        try:
+            async with bot.session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as r:
+                j = await r.json(content_type=None)
+            if kind == "ipwho" and isinstance(j, dict) and j.get("success"):
+                geo = {"cc": str(j.get("country_code") or "").upper(),
+                       "tz": str((j.get("timezone") or {}).get("id") or "")}
+            elif kind == "ipapi" and isinstance(j, dict) and j.get("status") == "success":
+                geo = {"cc": str(j.get("countryCode") or "").upper(), "tz": str(j.get("timezone") or "")}
+            if geo:
+                break
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            log.warning("IP地域の取得に失敗(%s): %s", kind, e)
+    _geo_cache[ip_s] = (now + (3600 if geo else 60), geo)
+    _cap(_geo_cache, 3000)
+    return geo
+
+
+async def geo_tz_check(request, ip_s: str, tz: str) -> tuple:
+    """IPの地域とブラウザのタイムゾーンを照合する。
+    戻り値: (判定, 詳細)  判定 = ok / mismatch(食い違い) / no_tz(ブラウザのTZが取れない) / tor / unknown(調べられず → 通す)"""
+    if not GEO_TZ_CHECK:
+        return "ok", ""
+    tz = (tz or "").strip()
+    if len(tz) > 64 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_+\-]*(/[A-Za-z0-9_+\-]+){0,2}", tz):
+        return "no_tz", ""
+    cc = cf_country(request)
+    if cc == "T1":
+        return "tor", "Tor"
+    ccs = _tz_countries(tz)
+    geo = None
+    if not (cc and ccs):
+        geo = await ip_geo(ip_s)
+        if geo and not cc:
+            cc = geo["cc"] or None
+    if cc and ccs:
+        return ("ok", "") if cc in ccs else ("mismatch", f"IPの国: {cc} / ブラウザのTZ: {tz}")
+    ip_tz = (geo or {}).get("tz") or ""
+    a, b = _tz_offset(tz), (_tz_offset(ip_tz) if ip_tz else None)
+    if a is None or b is None:
+        log.warning("Web認証: IP地域とタイムゾーンを照合できませんでした(ip=%s tz=%s)", ip_s, tz)
+        return "unknown", ""
+    return ("ok", "") if a == b else ("mismatch", f"IPのTZ: {ip_tz} / ブラウザのTZ: {tz}")
+
+
 def web_page(body: str, status: int = 200, script: str = "") -> web.Response:
     html = ('<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
             "<title>認証</title><style>\n" + WEB_PAGE_CSS + "</style></head>"
@@ -5229,7 +5389,7 @@ def web_disclosure(v: dict) -> str:
     """IPアドレスを使う確認がある時だけ、ボタンの下に1行で出す"""
     if not (v["block_vpn"] or v["block_alt_ip"]):
         return ""
-    return '<p class="sub">IPアドレスは不正対策の確認だけに使い、そのままは保存しません。</p>'
+    return '<p class="sub">IPアドレスとブラウザのタイムゾーンは不正対策の確認だけに使い、IPアドレスはそのままは保存しません。</p>'
 
 
 def web_verify_form(guild: discord.Guild, v: dict, t: str, notice: str = "", status: int = 200) -> web.Response:
@@ -5243,10 +5403,15 @@ def web_verify_form(guild: discord.Guild, v: dict, t: str, notice: str = "", sta
                   'function recaptchaOk() { confirmButton.disabled = false; }\n'
                   'function recaptchaNg() { confirmButton.disabled = true; }\n</script>'
                   '<script src="https://www.google.com/recaptcha/api.js" async defer></script>')
+    tz_field = ""
+    if v["block_vpn"] and GEO_TZ_CHECK:
+        tz_field = '<input type="hidden" name="tz" id="azqTz" value="">'
+        script += ('<script>try{document.getElementById("azqTz").value='
+                   'Intl.DateTimeFormat().resolvedOptions().timeZone||"";}catch(e){}</script>')
     err = f'<p class="err">エラー: {_esc(notice)}</p>' if notice else ""
     lead = "チェックを入れて「認証する」を押してください。" if RECAPTCHA_READY else "「認証する」を押してください。"
     return web_page(f"<h1>{_esc(guild.name)} の認証</h1><p>{lead}</p>{err}"
-                    f'<form method="POST" action="/v"><input type="hidden" name="t" value="{_esc(t)}">{widget}'
+                    f'<form method="POST" action="/v"><input type="hidden" name="t" value="{_esc(t)}">{tz_field}{widget}'
                     f'<button id="azqBtn" type="submit"{btn_attr}>認証する</button></form>{web_disclosure(v)}', status, script)
 
 
@@ -5334,11 +5499,24 @@ async def web_verify_post(request):
         if ip is None or ip.is_private or ip.is_loopback or ip.is_link_local:
             log.warning("Web認証: 接続元IPを確認できません(%s)。リバースプロキシ等を挟んでいないか確認してください", ip_s)
             return web_page("<h1>設定エラー</h1><p>接続元を確認できませんでした。管理者に連絡してください。</p>", 500)
-        if v["block_vpn"] and vpn_ranges.contains(ip_s):
+        vpn_hit = v["block_vpn"] and vpn_ranges.contains(ip_s)
+        tz_state, tz_info = "ok", ""
+        if v["block_vpn"] and not vpn_hit:
+            tz_state, tz_info = await geo_tz_check(request, ip_s, str(form.get("tz", "")))
+        if vpn_hit or tz_state in ("mismatch", "no_tz", "tor"):
             v["stats"]["denied"] += 1
             store.save()
-            await send_log(guild, make_embed("🛡️ VPN・プロキシの可能性(Web認証を拒否)", f"{member.mention} (`{member.id}`)\n問題なければ `/verify approve` で承認できます。", YELLOW))
-            return web_page("<h1>認証できませんでした</h1><p>VPN・プロキシ・データセンターの回線の可能性があります。<br>VPNなどを切ってから、Discordの認証ボタンでやり直してください。</p>", 403)
+            why_log = ("VPN・データセンターのIPレンジに該当" if vpn_hit else
+                       "IPの地域とブラウザのタイムゾーンが一致しない\n" + tz_info if tz_state == "mismatch" else
+                       "Tor経由の接続" if tz_state == "tor" else "ブラウザのタイムゾーンを取得できない")
+            await send_log(guild, make_embed("🛡️ VPN・プロキシの可能性(Web認証を拒否)",
+                                             f"{member.mention} (`{member.id}`)\n理由: {why_log}\n問題なければ `/verify approve` で承認できます。", YELLOW))
+            if tz_state == "no_tz":
+                return web_page("<h1>認証できませんでした</h1><p>ブラウザのタイムゾーンを確認できませんでした。<br>JavaScriptを有効にして、Discordの認証ボタンからやり直してください。</p>", 403)
+            extra = ("<br>VPNを使っていなくても、端末のタイムゾーンが実際の地域と違う設定だとこの表示になります。"
+                     if tz_state == "mismatch" else "")
+            return web_page("<h1>認証できませんでした</h1><p>VPN・プロキシ・データセンターの回線の可能性があります。<br>VPNなどを切ってから、Discordの認証ボタンでやり直してください。"
+                            + extra + "</p>", 403)
         if v["block_alt_ip"]:
             h, uid = ip_hash(ip_s), str(member.id)
             users = v["ip_hashes"].get(h, [])
@@ -5913,7 +6091,7 @@ async def verify_setup(interaction: discord.Interaction, channel: discord.TextCh
     block_rejoin="認証失敗・未認証でキックされた人の再参加を自動では通さない",
     block_cluster="作成時刻が近いアカウントが短時間に複数参加(サブ垢の疑い)したら自動では通さない",
     suspect_action="疑わしいアカウントへの処置",
-    block_vpn="Web認証で、VPN・プロキシ・データセンターの回線から認証させない",
+    block_vpn="Web認証で、VPN・プロキシ・データセンター回線(IPの地域とブラウザのタイムゾーンが食い違う場合も)から認証させない",
     block_alt_ip="Web認証で、同じ回線から別アカウントが認証済みなら承認待ちにする(サブ垢対策)",
 )
 @app_commands.choices(mode=MODE_CHOICES, violation=VIOLATION_CHOICES, suspect_action=SUSPECT_CHOICES)
@@ -9220,6 +9398,7 @@ class LevelStore:
         return self.guild(gid)["users"].setdefault(str(uid), {"xp": 0, "msg": 0})
 
     def save(self) -> None:
+        self.ver = getattr(self, "ver", 0) + 1      # 変更の版番号(ランキングのキャッシュが「変わったか」の判定に使う)
         self._dirty = True
         try:
             loop = asyncio.get_running_loop()
@@ -9248,7 +9427,7 @@ class LevelStore:
             return
         self._dirty = False
         try:
-            payload = self._dump()
+            payload = await json_dump_chunked(self.data)
             await asyncio.get_running_loop().run_in_executor(None, self._write, payload)
         except Exception:
             self._dirty = True
@@ -9270,7 +9449,26 @@ atexit.register(levels.flush)
 _lv_last: dict = {}
 
 
+_board_cache: dict = {}
+
+
+def _board_cached(g: discord.Guild, key: str, sig, build) -> list:
+    """順位表のキャッシュ。元データが変わった(sig が変わった)か、メンバー数が変わったときだけ作り直す。
+    返すリストは読み取り専用(呼び出し側は並べ替え・書き換えをしないこと)。"""
+    full = (sig, g.member_count)
+    hit = _board_cache.get((g.id, key))
+    if hit and hit[0] == full:
+        return hit[1]
+    rows = build()
+    _board_cache[(g.id, key)] = (full, rows)
+    return rows
+
+
 def lv_board(g: discord.Guild, key: str) -> list:
+    return _board_cached(g, "lv:" + key, getattr(levels, "ver", 0), lambda: _lv_board_calc(g, key))
+
+
+def _lv_board_calc(g: discord.Guild, key: str) -> list:
     rows = []
     for uid, r in levels.guild(g.id)["users"].items():
         v = r.get(key, 0)
@@ -9907,7 +10105,9 @@ def rk_rows(g: discord.Guild, key: str) -> list:
         return lv_board(g, key)
     if key == "money":
         return eco_board(g)
-    return ranked(g, period_totals(g.id, key))
+    # 週間・月間は期間の開始日が変わったときも作り直す
+    return _board_cached(g, "pt:" + key, (getattr(lg, "ver", 0), _period_start(key) if key != "total" else ""),
+                         lambda: ranked(g, period_totals(g.id, key)))
 
 
 class RankingView(discord.ui.View):
@@ -10072,7 +10272,7 @@ def eco_feature(gid: int, key: str, label: str) -> None:
 
 
 class EcoStore:
-    SAVE_DELAY = 3.0
+    SAVE_DELAY = 10.0
 
     def __init__(self, directory: str):
         os.makedirs(directory, exist_ok=True)
@@ -10152,6 +10352,7 @@ class EcoStore:
         return self._fill(rec, self.cfg(gid)["start_balance"])
 
     def save(self) -> None:
+        self.ver = getattr(self, "ver", 0) + 1      # 変更の版番号(ランキングのキャッシュが「変わったか」の判定に使う)
         self._dirty = True
         try:
             loop = asyncio.get_running_loop()
@@ -10185,7 +10386,7 @@ class EcoStore:
             return
         self._dirty = False
         try:
-            payload = self._dump()
+            payload = await json_dump_chunked(self.data)
             await asyncio.get_running_loop().run_in_executor(None, self._write, payload)
         except Exception:
             self._dirty = True
@@ -10276,6 +10477,14 @@ def eco_tx(gid: int, uid: int, delta: int, why: str, by: int = 0) -> None:
 
 
 def eco_board(g: discord.Guild) -> list:
+    """所持金ランキング(キャッシュ付き)。経済データが変わったときだけ作り直す"""
+    include = eco.cfg(g.id).get("rank_include_stocks", True)
+    if include:
+        eco_market(g.id)          # 株価を最新にする(動いたら版番号が上がり、下で作り直される)
+    return _board_cached(g, "eco", (getattr(eco, "ver", 0), include), lambda: _eco_board_calc(g))
+
+
+def _eco_board_calc(g: discord.Guild) -> list:
     """所持金ランキング。(メンバー, 値) のリスト。
     cfg の rank_include_stocks(既定ON)が有効なら、株の評価額を含めた「総資産」で比較する"""
     c = eco.cfg(g.id)
@@ -10360,7 +10569,7 @@ def eco_debt_text(gid: int, rec: dict) -> Optional[str]:
 # 実際の株ではなく、このBOT内だけの仮想株。1分ごとに価格が変動する(アクセス時に経過分だけ一気に進める)。
 
 ECO_STOCK_STEP = 5                   # 1ステップ = 5秒(株は5秒ごとに変動)
-ECO_STOCK_MAX_STEPS = 1728           # 一度に進める最大ステップ(オフライン中の補正上限)
+ECO_STOCK_MAX_STEPS = 360            # 一度に進める最大ステップ(オフライン中の補正上限。30分分。大きいと起動直後に数秒BOTが止まる)
 ECO_STOCK_HIST = 300                 # 通常: 5秒足300本(25分) / 1秒株: 1秒足300本(5分)
 ECO_STOCK_HH_MAX = 120               # 通常: 5分足(10時間) / 1秒株: 1分足(2時間)・60ステップごとに記録
 ECO_STOCK_DAYS = 60                  # 日足として残す数(60日分)
@@ -10546,6 +10755,7 @@ def eco_market(gid: int) -> dict:
             hr_done.append(sym)
             eco.save()
     now, moved = time.time(), False
+    today = _today()      # 銘柄ごとに何度も計算しない(500銘柄×数回の日付整形が地味に重い)
     for sym, st in mk.items():
         if "rise" in st:      # 廃止した上昇株機能: 保存済みの旧データ(RTAZ)を、現在の価格のまま通常株へ変換する
             for k in ("rise", "trend", "cr_left", "cr_depth", "cr_rec", "cr_f", "cr_tgt", "cr_tl", "cr_gap", "cr_count", "wob"):
@@ -10554,17 +10764,17 @@ def eco_market(gid: int) -> dict:
             st["t"] = now
             moved = True
         st.setdefault("open", st.get("price", 100))
-        st.setdefault("day", _today())
+        st.setdefault("day", today)
         st.setdefault("hist", [])
         st.setdefault("hh", [])
         st.setdefault("dd", [])
         st.setdefault("steps", 0)
-        if st["day"] != _today():
+        if st["day"] != today:
             dd = st.setdefault("dd", [])
             base_px = st.get("price", 0)
             dd.append(round(float(base_px), 2))   # 前日の終値を日足に記録
             del dd[:-ECO_STOCK_DAYS]
-            st["day"], st["open"] = _today(), base_px
+            st["day"], st["open"] = today, base_px
             moved = True
         t = float(st.get("t") or now)
         steps = min(int((now - t) // ECO_STOCK_STEP), ECO_STOCK_MAX_STEPS)
@@ -10595,8 +10805,20 @@ def eco_stock_chg5(st: dict) -> float:
     return (price - ref) / ref * 100 if ref > 0 else 0.0
 
 
+_holders_cache: dict = {}
+
+
 def eco_stock_holders(gid: int) -> dict:
-    """各銘柄の保有者数(人気順の指標)"""
+    """各銘柄の保有者数(人気順の指標)。全ユーザーを走査するので、5秒間は結果を使い回す(表示用なので多少古くてよい)"""
+    c = _holders_cache.get(gid)
+    if c and time.monotonic() - c[0] < 5:
+        return c[1]
+    res = _eco_stock_holders_calc(gid)
+    _holders_cache[gid] = (time.monotonic(), res)
+    return res
+
+
+def _eco_stock_holders_calc(gid: int) -> dict:
     holders: dict = {}
     for rec in eco.guild(gid)["users"].values():
         for sym, h in (rec.get("stocks") or {}).items():
@@ -14199,6 +14421,45 @@ async def ep_rank_watch():
 for _t in (ep_watch, ep_rank_watch):
     pass
 
+async def _eco_catchup_async(gid: int) -> None:
+    """再起動直後などで1分以上遅れている銘柄を、10銘柄ごとにイベントループへ制御を返しながら進める。
+    銘柄ごとに「いまの時刻」で計算し直すので、途中でコマンドが eco_market() を呼んでも二重には進まない。"""
+    mk = eco.guild(gid).get("stocks") or {}
+    moved = False
+    for i, (sym, st) in enumerate(list(mk.items())):
+        now = time.time()
+        steps = min(int((now - float(st.get("t") or now)) // ECO_STOCK_STEP), ECO_STOCK_MAX_STEPS)
+        if steps > 12 and "rise" not in st:
+            for _ in range(steps * (5 if st.get("fast") else 1)):
+                _stock_step(sym, st)
+            st["t"] = now
+            moved = True
+        if i % 10 == 9:
+            await asyncio.sleep(0)
+    if moved:
+        eco.save()
+
+
+@tasks.loop(seconds=5)
+async def eco_market_tick():
+    """株価を5秒ごとに少しずつ進める。アクセス時にまとめて計算すると、数秒間BOT全体が止まって「応答しない」になるため"""
+    for g in bot.guilds:
+        if not eco.guild(g.id).get("stocks"):      # 経済を使っていないサーバーには市場を作らない
+            continue
+        try:
+            await _eco_catchup_async(g.id)         # 大きく遅れた銘柄だけ、少しずつ追いつく
+            eco_market(g.id)                       # 残りの小さな遅れ・日付更新など
+        except Exception:
+            log.exception("株価の更新に失敗: %s", g.id)
+        await asyncio.sleep(0)                     # サーバーごとにイベントループへ制御を返す
+
+
+@eco_market_tick.before_loop
+async def _eco_tick_before():
+    await bot.wait_until_ready()
+
+
+
 
 @ep_watch.before_loop
 async def _ep_b1():
@@ -14526,7 +14787,7 @@ def economy_install() -> None:
     for cmd in (item_group, money_group, economy_group, loan_group, stock_group, market_group, lend_group, company_group):
         bot.tree.add_command(cmd)
     bot.add_listener(on_message_coin_drop, "on_message")
-    for t in (ep_watch, ep_rank_watch):
+    for t in (ep_watch, ep_rank_watch, eco_market_tick):
         if not t.is_running():
             t.start()
 
@@ -14870,6 +15131,319 @@ def levels_install() -> None:
     bot.add_listener(on_message_levels, "on_message")
     if not vc_xp_watch.is_running():
         vc_xp_watch.start()
+
+
+# ══════════════ YouTube 音楽再生 ══════════════
+MUSIC_YDL = {"format": "bestaudio[protocol^=http]/bestaudio/best", "noplaylist": True, "quiet": True, "no_warnings": True, "default_search": "ytsearch"}
+MUSIC_FF = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -user_agent \"" + BROWSER_UA + "\"", "options": "-vn"}
+music_players: dict = {}
+_music_updated = False
+
+
+def _music_opts(extra: dict) -> dict:
+    o = dict(MUSIC_YDL)
+    ck = os.environ.get("YT_COOKIES") or "cookies.txt"
+    if os.path.isfile(ck):
+        o["cookiefile"] = ck
+    o["extractor_args"] = {"youtube": extra}
+    return o
+
+
+def _music_fetch(q: str) -> dict:
+    import yt_dlp
+    ck = os.path.isfile(os.environ.get("YT_COOKIES") or "cookies.txt")
+    # DRM/ボット判定を避けるため、クライアントを順番に試す(Cookie有りならandroid系は使えない)
+    sets = ([["tv", "web_safari"], ["mweb", "tv_simply"]] if ck else
+            [["android_vr"], ["tv"], ["tv_simply"], ["web_safari"], ["mweb"]])
+    err = None
+    for cl in sets:
+        try:
+            with yt_dlp.YoutubeDL(_music_opts({"player_client": cl})) as y:
+                i = y.extract_info(q, download=False)
+                if "entries" in i:
+                    i = next((e for e in i["entries"] if e), None)
+            if not i or not i.get("url"):
+                raise ValueError("見つかりませんでした")
+            return {"id": i["id"], "title": i.get("title") or "?", "url": i["url"],
+                    "page": i.get("webpage_url") or f"https://www.youtube.com/watch?v={i['id']}",
+                    "dur": int(i.get("duration") or 0), "thumb": i.get("thumbnail"), "ts": time.time(), "hdr": {}, "cl": cl}
+        except Exception as e:
+            err = e
+    raise err
+
+
+def _music_related(title: str, seen: set):
+    import yt_dlp
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True}) as y:
+        r = y.extract_info(f"ytsearch8:{title}", download=False)
+    return next((e["id"] for e in r.get("entries", []) if e and e.get("id") not in seen), None)
+
+
+def _mt(s: float) -> str:
+    s = int(s)
+    return f"{s // 60}:{s % 60:02d}"
+
+
+class MusicPlayer:
+    def __init__(self, vc, ch):
+        self.vc, self.ch, self.msg = vc, ch, None
+        self.q: deque = deque()
+        self.cur = None
+        self.loop = self.auto = self.paused = self.dead = self.skip = False
+        self.started = 0.0
+        self.pt = 0.0
+        self.seen: set = set()
+        self.lock = asyncio.Lock()
+
+    def pos(self) -> float:
+        if not self.cur:
+            return 0
+        t = self.pt if self.paused else time.time() - self.started
+        return min(max(t, 0), self.cur["dur"] or t)
+
+    def embed(self) -> discord.Embed:
+        c = self.cur
+        e = discord.Embed(title=c["title"], url=c["page"], color=0x2b2d31)
+        if c["thumb"]:
+            e.set_thumbnail(url=c["thumb"])
+        e.description = f"リクエスト: {c['req']}"
+        d = c["dur"]
+        if d:
+            n = int(self.pos() / d * 20)
+            e.description += f"\n\n`{'▬' * n}●{'▬' * (20 - n)}` {_mt(self.pos())} / {_mt(d)}"
+        e.add_field(name="次の曲", value=self.q[0]["title"] if self.q else "無し", inline=False)
+        return e
+
+
+class MusicView(discord.ui.View):
+    def __init__(self, p: MusicPlayer):
+        super().__init__(timeout=None)
+        self.p = p
+        self.add_item(discord.ui.Button(label="動画", url=p.cur["page"], row=0))
+        for lab, st, fn, row in (
+            ("一時停止" if not p.paused else "再開", discord.ButtonStyle.secondary, self.b_pause, 0),
+            ("スキップ", discord.ButtonStyle.secondary, self.b_skip, 0),
+            ("ストップ", discord.ButtonStyle.danger, self.b_stop, 0),
+            ("ループ再生", discord.ButtonStyle.success if p.loop else discord.ButtonStyle.secondary, self.b_loop, 1),
+            ("再生リスト", discord.ButtonStyle.secondary, self.b_list, 1),
+            ("自動再生", discord.ButtonStyle.success if p.auto else discord.ButtonStyle.secondary, self.b_auto, 2),
+        ):
+            b = discord.ui.Button(label=lab, style=st, row=row)
+            b.callback = fn
+            self.add_item(b)
+
+    async def interaction_check(self, it: discord.Interaction) -> bool:
+        u = it.user
+        if self.p.vc.is_connected() and getattr(getattr(u, "voice", None), "channel", None) == self.p.vc.channel:
+            return True
+        await it.response.send_message("同じボイスチャンネルに入ってから操作してください。", ephemeral=True)
+        return False
+
+    async def _ref(self, it):
+        await it.response.edit_message(embed=self.p.embed(), view=MusicView(self.p))
+
+    async def b_pause(self, it):
+        p = self.p
+        if p.paused:
+            p.vc.resume(); p.started = time.time() - p.pt; p.paused = False
+        else:
+            p.vc.pause(); p.pt = time.time() - p.started; p.paused = True
+        await self._ref(it)
+
+    async def b_skip(self, it):
+        self.p.skip = True
+        self.p.vc.stop()
+        await it.response.defer()
+
+    async def b_stop(self, it):
+        await music_end(self.p)
+        await it.response.edit_message(content="⏹ 停止しました。", embed=None, view=None)
+
+    async def b_loop(self, it):
+        self.p.loop = not self.p.loop
+        await self._ref(it)
+
+    async def b_auto(self, it):
+        self.p.auto = not self.p.auto
+        await self._ref(it)
+
+    async def b_list(self, it):
+        p = self.p
+        t = "\n".join(f"{n}. {x['title']}" for n, x in enumerate(list(p.q)[:15], 1)) or "待機中の曲はありません。"
+        await it.response.send_message(t[:1900], ephemeral=True)
+
+
+async def music_end(p: MusicPlayer) -> None:
+    p.dead = True
+    p.q.clear()
+    music_players.pop(p.vc.guild.id, None)
+    try:
+        await p.vc.disconnect()
+    except Exception:
+        pass
+
+
+async def music_start(p: MusicPlayer, item: dict, resend: bool = True) -> None:
+    if time.time() - item["ts"] > 600:
+        try:
+            n = await run_heavy(_music_fetch, item["page"])
+            item.update(url=n["url"], ts=n["ts"], hdr=n["hdr"])
+        except Exception:
+            return await music_next(p)
+    p.cur, p.paused, p.skip = item, False, False
+    p.seen.add(item["id"])
+    p.started = time.time()
+    loop = asyncio.get_running_loop()
+
+    t0 = time.time()
+
+    async def _fail(msg):
+        p.dead = True
+        try:
+            await p.ch.send(f"⚠️ 再生に失敗したため退出しました: {msg[:300]}")
+        except Exception:
+            pass
+        await music_end(p)
+
+    def _after(err):
+        if p.dead:
+            return
+        if err or (time.time() - t0 < 2 and not p.skip):
+            print(f"[music] 再生エラー: {err!r}")
+            asyncio.run_coroutine_threadsafe(_fail(f"{err or 'ffmpegが即時終了しました(ffmpeg未導入/URL無効の可能性)'}"), loop)
+            return
+        asyncio.run_coroutine_threadsafe(music_next(p), loop)
+
+    if not shutil.which("ffmpeg"):
+        return await _fail("ffmpeg が見つかりません。サーバーに ffmpeg を導入してください。")
+    try:
+        ck = os.environ.get("YT_COOKIES") or "cookies.txt"
+        cmd = [sys.executable, "-m", "yt_dlp", "-q", "--no-warnings", "--no-playlist", "-f", "bestaudio/best",
+               "--extractor-args", "youtube:player_client=" + ",".join(item.get("cl") or ["tv", "web_safari"]), "-o", "-"]
+        if os.path.isfile(ck):
+            cmd += ["--cookies", ck]
+        yp = subprocess.Popen(cmd + [item["page"]], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        p.yp = yp
+        p.vc.play(discord.FFmpegPCMAudio(yp.stdout, pipe=True, options="-vn"), after=lambda e, _a=_after, _y=yp: (_y.kill(), _a(e)))
+    except Exception as e:
+        return await _fail(str(e))
+    if p.msg and not resend:
+        try:
+            await p.msg.edit(embed=p.embed(), view=MusicView(p))
+            return
+        except Exception:
+            pass
+    if p.msg:
+        try:
+            await p.msg.delete()
+        except Exception:
+            pass
+    p.msg = await p.ch.send(embed=p.embed(), view=MusicView(p))
+
+
+async def music_next(p: MusicPlayer) -> None:
+    async with p.lock:
+        if p.dead:
+            return
+        last = p.cur
+        if last and p.loop and not p.skip:
+            return await music_start(p, last, resend=False)
+        if p.q:
+            return await music_start(p, p.q.popleft())
+        if p.auto and last:
+            try:
+                vid = await run_heavy(_music_related, last["title"], p.seen)
+                if vid:
+                    n = await run_heavy(_music_fetch, f"https://www.youtube.com/watch?v={vid}")
+                    n["req"] = "自動再生"
+                    return await music_start(p, n)
+            except Exception:
+                pass
+        p.cur = None
+        if p.msg:
+            try:
+                await p.msg.edit(content="✅ 再生が終わりました。", embed=None, view=None)
+            except Exception:
+                pass
+        await music_end(p)
+
+
+def _music_update() -> None:
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-U", "--quiet", "yt-dlp"], timeout=120)
+    except Exception:
+        pass
+
+
+@tasks.loop(seconds=10)
+async def music_tick():
+    for p in list(music_players.values()):
+        if p.cur and p.msg and not p.paused and not p.dead:
+            try:
+                await p.msg.edit(embed=p.embed())
+            except Exception:
+                pass
+        if p.vc.is_connected() and not p.dead and not any(not m.bot for m in p.vc.channel.members):
+            await music_end(p)
+
+
+@bot.tree.command(name="play", description="YouTubeの音楽を再生します(URLまたは検索ワード)")
+@app_commands.describe(query="YouTubeのURLまたは検索ワード")
+@app_commands.guild_only()
+async def music_play(it: discord.Interaction, query: str):
+    vs = getattr(it.user, "voice", None)
+    if not vs or not vs.channel:
+        return await it.response.send_message("先にボイスチャンネルに参加してください。", ephemeral=True)
+    await it.response.defer()
+    global _music_updated
+    if not _music_updated:
+        _music_updated = True
+        await run_heavy(_music_update)
+    try:
+        item = await run_heavy(_music_fetch, query)
+    except ModuleNotFoundError:
+        return await it.followup.send("yt-dlp が未導入です。Botを再起動してください。")
+    except Exception as e:
+        return await it.followup.send(f"取得に失敗しました: {str(e)[:150]}")
+    item["req"] = it.user.mention
+    p = music_players.get(it.guild_id)
+    if not p or p.dead or not p.vc.is_connected():
+        try:
+            vc = it.guild.voice_client or await vs.channel.connect()
+        except Exception as e:
+            return await it.followup.send(f"接続に失敗しました(PyNaCl/ffmpegを確認): {str(e)[:120]}")
+        p = music_players[it.guild_id] = MusicPlayer(vc, it.channel)
+    if not music_tick.is_running():
+        music_tick.start()
+    if p.cur:
+        p.q.append(item)
+        return await it.followup.send(f"➕ キューに追加: **{item['title']}**")
+    await it.followup.send(f"▶ {item['title']}")
+    await music_start(p, item)
+
+
+async def _voicetest_run(guild, vs, send):
+    logging.getLogger("discord.voice_state").setLevel(logging.DEBUG)
+    logging.getLogger("discord.player").setLevel(logging.DEBUG)
+    logging.getLogger("discord.gateway").setLevel(logging.DEBUG)
+    try:
+        vc = guild.voice_client or await vs.channel.connect()
+        done = asyncio.Event()
+        lp = asyncio.get_running_loop()
+        vc.play(discord.FFmpegPCMAudio("sine=frequency=440:duration=4", before_options="-f lavfi", options="-vn"),
+                after=lambda e: lp.call_soon_threadsafe(done.set))
+        await asyncio.sleep(1.5)
+        st = getattr(vc, "_connection", None)
+        await send(f"🔊 4秒間ピー音を送信中…(opus={discord.opus.is_loaded()}, mode={getattr(vc, 'mode', '?')}, "
+                   f"dave_ver={getattr(st, 'dave_protocol_version', '?')}, dave_ready={getattr(getattr(st, 'dave_session', None), 'ready', None)}, "
+                   f"can_encrypt={getattr(st, 'can_encrypt', '?')}, downgraded={getattr(st, 'dave_downgraded', '?')}, "
+                   f"ep={getattr(vc, 'endpoint', '?')}, latency={getattr(vc, 'latency', 0)*1000:.0f}ms, ws={vc.is_connected()})")
+        await asyncio.wait_for(done.wait(), 15)
+    except Exception as e:
+        await send(f"❌ {type(e).__name__}: {str(e)[:200]}")
+    finally:
+        if guild.voice_client and guild.id not in music_players:
+            await guild.voice_client.disconnect()
 
 
 def add_dashboard_routes(app: web.Application) -> None:
