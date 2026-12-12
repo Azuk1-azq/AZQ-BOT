@@ -1,10 +1,10 @@
-# 🛡️ AZQ BOT
+# 🛡️ AZQ BOT 公式サイト:https://sys.azuk1.com
 ## /webでダッシュボードを開けます
 荒らし対策・メンバー認証・サポートチケット・ロールパネル・過疎診断・モデレーションなど、サーバー管理に必要な機能を1つにまとめた高機能 Discord Bot です。`discord.py` 製で、`bot.py` 1ファイルで動きます。
 
 - 📢 サポートサーバー: [discord.gg/tAKTK9MYdc](https://discord.gg/tAKTK9MYdc)
   (メンテナンス・障害・アップデートのお知らせはここでのみ配信します)
-- 🌐 公式サイト: [sys.azuk1.com](https://sys.azuk1.com/)
+- 🌐 招待リンク: [sys.azuk1.com](https://sys.azuk1.com/)
 重要なお知らせ:
 if interaction.user.id != 1453953586626166899:,ECO_STOCK_ADMIN_ID = 1453953586626166899が定義されています。必ず自分でホスティングする場合は書き換えてください。
 
