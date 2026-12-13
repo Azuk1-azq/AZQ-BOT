@@ -13,7 +13,7 @@
 <main>
 <div class="wrap">
 <div class="band"><div class="hgrid"><div>
-<a class="latest" href="../patchnote/2.4.html">v2.4 レベル除外・ロールオークション・音楽再生</a>
+<a class="latest" href="../patchnote/2.45.html">v2.45 フリマ・貸し借り・会社を追加、荒らし対策を強化</a>
 <h1>AZQ BOT</h1>
 <p class="lead">荒らし対策・メンバー認証・サポートチケットをひとつにまとめたDiscord Bot。</p>
 <div class="btns"><a class="btn" href="https://discord.com/oauth2/authorize?client_id=1556124525459013713&amp;permissions=1099780189206&amp;integration_type=0&amp;scope=bot+applications.commands">サーバーに導入する</a><a class="btn alt" href="../patchnote/index.html">パッチノートを見る</a><a href="https://github.com/Azuk1-azq/AZQ-BOT/blob/main/bot.py" rel="noopener">コードをダウンロード</a></div>
@@ -39,7 +39,7 @@
 <h2>サーバー管理に必要な機能</h2>
 
 <div class="fb">
-<div><h3>荒らし対策</h3><p>連投・同一メッセージ・メンション爆撃・招待リンク・NGワード・レイド(大量参加)を自動検知し、削除やタイムアウトを行います。</p>
+<div><h3>荒らし対策</h3><p>連投・同一メッセージ・メンション爆撃・招待リンク・NGワード・レイド(大量参加)を自動検知し、削除や処置を行います。連投した人にだけ隔離ロールか低速モードをかけられ、<code>.gg/xxx</code> や <code>ttps://</code> のように崩した招待リンクも検知します。</p>
 <div class="chips"><span>連投</span><span>同一投稿</span><span>メンション爆撃</span><span>招待リンク</span><span>NGワード</span><span>レイド検知</span></div></div>
 <figure class="vis"><div class="dc"><div><div class="who">AZQ BOT<span class="tag">BOT</span></div>
 <div class="emb red"><h4>レイドを検知しました</h4><p>短時間に大量の参加がありました。メンバー認証を自動で強化しています。</p></div></div></div><figcaption>Fig 1 — レイド検知時の動作イメージ</figcaption></figure>
@@ -84,7 +84,7 @@
 <div class="tile"><h3>リマインダー</h3><p><code>/remind set</code> で指定時間にDMでお知らせ。<code>30m</code> <code>2h</code> <code>1d</code> のような指定ができ、再起動後も消えません。一覧と取り消しもコマンドで。</p></div>
 <div class="tile"><h3>ping</h3><p><code>/ping</code> でBOTの応答速度、<code>/ping target:ドメイン</code> でWebサイトの応答時間を測定します。</p></div>
 <div class="tile"><h3>再起動後も安心</h3><p>メンテナンスなどでBOTが再起動しても、認証・チケット・ロールパネルのボタンはそのまま使えます。オフライン中にパネルが消えていた場合は、起動時に自動で再設置します。</p></div>
-<div class="tile"><h3>経済(コイン)</h3><p><code>/daily</code> <code>/work</code> でコインを稼ぎ、<code>/shop</code> でアイテムを売買。所持金が0になっても上限まで借金できる <code>/loan</code> や、価格が1分ごとに変動する仮想株の売買 <code>/stock</code> もあります。初期所持金や報酬額はサーバーごとに設定でき、他の経済BOTからの移行も <code>/money import</code> で行えます。</p></div>
+<div class="tile"><h3>経済(コイン)</h3><p><code>/daily</code> <code>/work</code> でコインを稼ぎ、<code>/shop</code> でアイテムを売買。所持金が0になっても上限まで借金できる <code>/loan</code> や、価格が1分ごとに変動する仮想株の売買 <code>/stock</code> もあります。アイテムの売買とオークション <code>/market</code>、メンバー同士の貸し借り <code>/lend</code>、会社を作って稼ぐ・出資する <code>/company</code> にも対応しています。初期所持金や報酬額はサーバーごとに設定でき、他の経済BOTからの移行も <code>/money import</code> で行えます。</p></div>
 <div class="tile"><h3>モデレーション(管理者のみ)</h3><p>ログ・ウェルカム・自動ロールの設定にも対応。<code>/userinfo</code> <code>/serverinfo</code> <code>/avatar</code> の情報コマンドもあります。コマンド一覧は <code>/help</code> で確認できます。</p>
 <div class="chips"><span>kick</span><span>ban</span><span>timeout</span><span>warn</span><span>purge</span><span>lock</span><span>slowmode</span><span>ロール操作</span></div></div>
 </div>
@@ -167,13 +167,13 @@
 <h2>最近のアップデート</h2>
 <p>メンテナンス・障害・アップデートのお知らせは<a href="https://discord.gg/tAKTK9MYdc" rel="noopener" target="_blank">サポートサーバー</a>でも配信しています。</p>
 <ul class="list">
-<li><a class="item" href="../patchnote/2.3.html"><div class="meta"><span class="ver">v2.3</span><span class="new">最新</span></div><h3>バージョン 2.3 のパッチノート</h3><p>経済機能を大幅強化。借金(/loan)、仮想株の売買(/stock)、経済ガイド(/economyinfo)、Webダッシュボードに経済タブ(/economyweb)を追加。初期所持金を100に変更</p></a></li>
+<li><a class="item" href="../patchnote/2.45.html"><div class="meta"><span class="ver">v2.45</span><span class="new">最新</span></div><h3>バージョン 2.45 のパッチノート</h3><p>アイテムの個人間売買とオークション(/market)、貸し借り(/lend)、会社と出資(/company)、順位を抜かれたときのDM通知(/ranknotify)を追加。連投者にだけ隔離ロール・低速モードをかけ、崩して書かれた招待リンクも検知。管理ログの項目を追加</p></a></li>
+<li><a class="item" href="../patchnote/2.4.html"><div class="meta"><span class="ver">v2.4</span></div><h3>バージョン 2.4 のパッチノート</h3><p>レベルを付けないチャンネル・ロールの設定(/levelexclude)、ロールのオークション(/roleauction)、YouTubeの音楽再生(/play)を追加。保存や集計の軽量化</p></a></li>
+<li><a class="item" href="../patchnote/2.3.html"><div class="meta"><span class="ver">v2.3</span></div><h3>バージョン 2.3 のパッチノート</h3><p>経済機能を大幅強化。借金(/loan)、仮想株の売買(/stock)、経済ガイド(/economyinfo)、Webダッシュボードに経済タブ(/economyweb)を追加。初期所持金を100に変更</p></a></li>
 <li><a class="item" href="../patchnote/2.2.html"><div class="meta"><span class="ver">v2.2</span></div><h3>バージョン 2.2 のパッチノート</h3><p>投票・リマインダーを追加。安定性の修正(複数サーバーでの隔離実行・設定ファイルのバックアップ・メンション検知の精度向上)</p></a></li>
 <li><a class="item" href="../patchnote/2.1.html"><div class="meta"><span class="ver">v2.1</span></div><h3>バージョン 2.1 のパッチノート</h3><p>レベル機能を追加(ランクカード・ランキング・XPの管理・他のBOTからの移行)</p></a></li>
 <li><a class="item" href="../patchnote/1.9.html"><div class="meta"><span class="ver">v1.9</span></div><h3>バージョン 1.9 のパッチノート</h3><p>サーバー管理機能を追加(役職・参加申請・スタッフ応募・ロール管理・ポイント)</p></a></li>
 <li><a class="item" href="../patchnote/1.8.html"><div class="meta"><span class="ver">v1.8</span></div><h3>バージョン 1.8 のパッチノート</h3><p>王様ゲームを追加(番号と王様を自動で振り分け)</p></a></li>
-<li><a class="item" href="../patchnote/1.7.html"><div class="meta"><span class="ver">v1.7</span></div><h3>バージョン 1.7 のパッチノート</h3><p>ウェルカム画像を追加(背景画像も変更可能)</p></a></li>
-<li><a class="item" href="../patchnote/1.6.html"><div class="meta"><span class="ver">v1.6</span></div><h3>バージョン 1.6 のパッチノート</h3><p>Web認証にreCAPTCHAを追加</p></a></li>
 </ul>
 <a class="more" href="../patchnote/index.html">すべてのパッチノートを見る</a>
 </section>
