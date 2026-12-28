@@ -71,7 +71,7 @@ VPN_LIST_URLS = [u for u in (os.getenv("VPN_LIST_URLS") or
                              "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt,"
                              "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/datacenter/ipv4.txt").split(",") if u.strip()]
 VPN_LIST_AUTO = os.getenv("VPN_LIST_AUTO", "1") != "0"
-# IPの地域とブラウザのタイムゾーンが食い違ったらVPN扱いにする(0で無効)
+# IPの国とブラウザのタイムゾーンが食い違ったらVPN扱いにする(0で無効。CF_PROXY=1 のときだけ働く)
 GEO_TZ_CHECK = os.getenv("GEO_TZ_CHECK", "1") != "0"
 if DASHBOARD_URL and not re.match(r"^https?://", DASHBOARD_URL, re.I):
     DASHBOARD_URL = ("https://" if TLS_READY else "http://") + DASHBOARD_URL
@@ -98,6 +98,18 @@ except OSError:
     pass
 logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt="%Y-%m-%d %H:%M:%S", handlers=LOG_HANDLERS)
 log = logging.getLogger("azqbot")
+
+
+class _HideRemoteIP(logging.Filter):
+    """aiohttpがエラー時に出力する接続元IPを伏せる"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if str(record.msg).startswith("Error handling request from"):
+            record.args = ("(IPは記録しません)",)
+        return True
+
+
+logging.getLogger("aiohttp.server").addFilter(_HideRemoteIP())
 
 DEFAULTS = {
     "log_channel": None,
@@ -461,7 +473,7 @@ async def start_web():
     @web.middleware
     async def cf_only(request, handler):
         if CF_PROXY and request.path != "/health" and not _is_cf_peer(request.remote or ""):
-            log.warning("Cloudflare以外からのアクセスを拒否: remote=%s path=%s", request.remote, request.path)
+            log.warning("Cloudflare以外からのアクセスを拒否: path=%s", request.path)
             raise web.HTTPForbidden()
         return await handler(request)
 
@@ -477,7 +489,8 @@ async def start_web():
     if WEB_READY:
         app.router.add_get("/v", web_verify_get)
         app.router.add_post("/v", web_verify_post)
-    runner = web.AppRunner(app)
+    # 標準のアクセスログは接続元IPとURL内のトークンを記録するので無効にする
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     ssl_ctx = None
     if TLS_READY:
@@ -497,6 +510,8 @@ async def start_web():
         await runner.cleanup()
         return
     bot.web_runner = runner
+    if WEB_READY and GEO_TZ_CHECK and not CF_PROXY:
+        log.info("IPの国とタイムゾーンの照合は、Cloudflare経由(CF_PROXY=1)でないため行いません(VPNリストの判定は働きます)")
     if WEB_READY:
         bot._vpn_task = asyncio.create_task(vpn_list_loop())
     if ssl_ctx:
@@ -566,7 +581,7 @@ def _eco_url(gid: int, uid: int) -> Optional[str]:
 def _eco_ctx(request) -> str:
     """経済Web用ログの共通情報(トークン本体は秘匿のため出さない)"""
     ua = (request.headers.get("User-Agent") or "-")[:80]
-    return f"ip={request.headers.get('X-Forwarded-For') or request.remote} ua={ua!r}"
+    return f"ua={ua!r}"
 
 
 async def eco_page(request):
@@ -658,9 +673,9 @@ async def eco_api_post(request):
             raise web.HTTPBadRequest(text="入力が正しくありません")
         fn = ECO_WEB_HANDLERS.get(str(d.get("action")))
         if not fn:
-            log.warning("Web経済操作: 不明なaction=%s guild=%s user=%s ip=%s", d.get("action"), g.id, m.id, request.remote)
+            log.warning("Web経済操作: 不明なaction=%s guild=%s user=%s", d.get("action"), g.id, m.id)
             raise web.HTTPBadRequest(text="不明な操作です")
-        log.info("Web経済操作: guild=%s(%s) user=%s(%s) action=%s ip=%s", g.name, g.id, m, m.id, d.get("action"), request.remote)
+        log.info("Web経済操作: guild=%s(%s) user=%s(%s) action=%s", g.name, g.id, m, m.id, d.get("action"))
         res = await fn(g, m, d)
         msg, data = res if isinstance(res, tuple) else (res, None)
         log.info("経済Web操作 成功: guild=%s user=%s(%s) action=%s %.1fms 結果=%s", g.id, m, m.id, d.get("action"),
@@ -5252,7 +5267,6 @@ _TZ_ALIAS = {
 }
 _TZ_ALIAS.update({v: k for k, v in list(_TZ_ALIAS.items())})
 _TZ_CC: Optional[dict] = None
-_geo_cache: dict = {}
 
 
 def _tz_country_map() -> dict:
@@ -5294,7 +5308,7 @@ def _tz_country_map() -> dict:
                 m.setdefault(cols[2].strip(), set()).update(c for c in cols[0].split(",") if c)
     _TZ_CC = m
     if not m:
-        log.warning("zone.tab が見つかりません。タイムゾーンの照合はUTCオフセット比較になります(pip install tzdata を推奨)")
+        log.warning("zone.tab が見つかりません。タイムゾーンの照合はできません(pip install tzdata を推奨)")
     return m
 
 
@@ -5320,34 +5334,16 @@ def cf_country(request) -> Optional[str]:
     return None
 
 
-async def ip_geo(ip_s: str) -> Optional[dict]:
-    """IPの国コードとタイムゾーンを調べる(無料API・1時間キャッシュ)。失敗したら None"""
-    now = time.time()
-    hit = _geo_cache.get(ip_s)
-    if hit and hit[0] > now:
-        return hit[1]
-    geo = None
-    for url, kind in ((f"https://ipwho.is/{ip_s}?fields=success,country_code,timezone", "ipwho"),
-                      (f"http://ip-api.com/json/{ip_s}?fields=status,countryCode,timezone", "ipapi")):
-        try:
-            async with bot.session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as r:
-                j = await r.json(content_type=None)
-            if kind == "ipwho" and isinstance(j, dict) and j.get("success"):
-                geo = {"cc": str(j.get("country_code") or "").upper(),
-                       "tz": str((j.get("timezone") or {}).get("id") or "")}
-            elif kind == "ipapi" and isinstance(j, dict) and j.get("status") == "success":
-                geo = {"cc": str(j.get("countryCode") or "").upper(), "tz": str(j.get("timezone") or "")}
-            if geo:
-                break
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
-            log.warning("IP地域の取得に失敗(%s): %s", kind, e)
-    _geo_cache[ip_s] = (now + (3600 if geo else 60), geo)
-    _cap(_geo_cache, 3000)
-    return geo
+def _country_offsets(cc: str) -> set:
+    """国コードに属するタイムゾーンの、現在のUTCオフセットの集合"""
+    offs = {_tz_offset(name) for name, ccs in _tz_country_map().items() if cc in ccs}
+    offs.discard(None)
+    return offs
 
 
-async def geo_tz_check(request, ip_s: str, tz: str) -> tuple:
-    """IPの地域とブラウザのタイムゾーンを照合する。
+def geo_tz_check(request, tz: str) -> tuple:
+    """Cloudflareが付ける国コードと、ブラウザのタイムゾーンを照合する。
+    利用者のIPは外部に送らない。国コードが無い(Cloudflare経由でない)ときは照合しない。
     戻り値: (判定, 詳細)  判定 = ok / mismatch(食い違い) / no_tz(ブラウザのTZが取れない) / tor / unknown(調べられず → 通す)"""
     if not GEO_TZ_CHECK:
         return "ok", ""
@@ -5357,20 +5353,17 @@ async def geo_tz_check(request, ip_s: str, tz: str) -> tuple:
     cc = cf_country(request)
     if cc == "T1":
         return "tor", "Tor"
-    ccs = _tz_countries(tz)
-    geo = None
-    if not (cc and ccs):
-        geo = await ip_geo(ip_s)
-        if geo and not cc:
-            cc = geo["cc"] or None
-    if cc and ccs:
-        return ("ok", "") if cc in ccs else ("mismatch", f"IPの国: {cc} / ブラウザのTZ: {tz}")
-    ip_tz = (geo or {}).get("tz") or ""
-    a, b = _tz_offset(tz), (_tz_offset(ip_tz) if ip_tz else None)
-    if a is None or b is None:
-        log.warning("Web認証: IP地域とタイムゾーンを照合できませんでした(ip=%s tz=%s)", ip_s, tz)
+    if not cc:
         return "unknown", ""
-    return ("ok", "") if a == b else ("mismatch", f"IPのTZ: {ip_tz} / ブラウザのTZ: {tz}")
+    ccs = _tz_countries(tz)
+    if ccs:
+        ok = cc in ccs
+    else:  # UTC などの国を持たないTZは、UTCオフセットで比べる
+        off, offs = _tz_offset(tz), _country_offsets(cc)
+        if off is None or not offs:
+            return "unknown", ""
+        ok = off in offs
+    return ("ok", "") if ok else ("mismatch", f"IPの国: {cc} / ブラウザのTZ: {tz}")
 
 
 def web_page(body: str, status: int = 200, script: str = "") -> web.Response:
@@ -5497,12 +5490,12 @@ async def web_verify_post(request):
         except ValueError:
             ip = None
         if ip is None or ip.is_private or ip.is_loopback or ip.is_link_local:
-            log.warning("Web認証: 接続元IPを確認できません(%s)。リバースプロキシ等を挟んでいないか確認してください", ip_s)
+            log.warning("Web認証: 接続元IPを確認できません。リバースプロキシ等を挟んでいないか確認してください")
             return web_page("<h1>設定エラー</h1><p>接続元を確認できませんでした。管理者に連絡してください。</p>", 500)
         vpn_hit = v["block_vpn"] and vpn_ranges.contains(ip_s)
         tz_state, tz_info = "ok", ""
         if v["block_vpn"] and not vpn_hit:
-            tz_state, tz_info = await geo_tz_check(request, ip_s, str(form.get("tz", "")))
+            tz_state, tz_info = geo_tz_check(request, str(form.get("tz", "")))
         if vpn_hit or tz_state in ("mismatch", "no_tz", "tor"):
             v["stats"]["denied"] += 1
             store.save()
@@ -6091,7 +6084,7 @@ async def verify_setup(interaction: discord.Interaction, channel: discord.TextCh
     block_rejoin="認証失敗・未認証でキックされた人の再参加を自動では通さない",
     block_cluster="作成時刻が近いアカウントが短時間に複数参加(サブ垢の疑い)したら自動では通さない",
     suspect_action="疑わしいアカウントへの処置",
-    block_vpn="Web認証で、VPN・プロキシ・データセンター回線(IPの地域とブラウザのタイムゾーンが食い違う場合も)から認証させない",
+    block_vpn="Web認証で、VPN・プロキシ・データセンター回線(Cloudflare経由ではIPの国とTZの食い違いも)から認証させない",
     block_alt_ip="Web認証で、同じ回線から別アカウントが認証済みなら承認待ちにする(サブ垢対策)",
 )
 @app_commands.choices(mode=MODE_CHOICES, violation=VIOLATION_CHOICES, suspect_action=SUSPECT_CHOICES)
