@@ -98,7 +98,7 @@ if os.name == "posix":
 LOG_HANDLERS = [logging.StreamHandler()]
 try:
     LOG_HANDLERS.append(logging.handlers.RotatingFileHandler(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "azqbot.log"),
+        os.path.join(os.getenv("LOG_DIR") or os.path.dirname(os.path.abspath(__file__)), "azqbot.log"),
         maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"))
 except OSError:
     pass
@@ -317,13 +317,32 @@ async def json_dump_chunked(obj, depth=3, every=64):
         await asyncio.sleep(0)
     return "{" + ",".join(parts) + "}"
 
+ECO_SAVE_HIST = 60        # 保存する短期チャートの本数(メモリ上は ECO_STOCK_HIST 本のまま)
+ECO_SAVE_HH_IDLE = 12     # 誰も株を持っていないサーバーで保存する5分足の本数
+
+def _eco_slim(g: dict) -> dict:
+    """保存用に、短期チャートだけを間引いたコピーを返す(元のデータ・価格・日足・所持金・保有株は変えない)"""
+    mk = g.get("stocks")
+    if not mk:
+        return g
+    held = any(isinstance(h, dict) and int(h.get("n", 0) or 0) > 0
+               for u in g.get("users", {}).values() for h in (u.get("stocks") or {}).values())
+    out = {}
+    for sym, st in mk.items():
+        row = dict(st)
+        row["hist"] = (st.get("hist") or [])[-ECO_SAVE_HIST:] if held else []
+        if not held:
+            row["hh"] = (st.get("hh") or [])[-ECO_SAVE_HH_IDLE:]
+        out[sym] = row
+    return {**g, "stocks": out}
+
 async def _write_economy(st):
     # The coroutine is shielded by the caller. Serialize exactly one guild per turn.
     tmp=st.path+".tmp"
     with open(tmp,"wb") as f:
         f.write(b"{")
         for index,(gid,data) in enumerate(list(st.data.items())):
-            row=json.dumps(data,ensure_ascii=False,separators=(",",":")).encode()
+            row=json.dumps(_eco_slim(data),ensure_ascii=False,separators=(",",":")).encode()
             f.write((b"," if index else b"")+json.dumps(gid).encode()+b":")
             await asyncio.to_thread(f.write,row)
             del row
@@ -10775,7 +10794,7 @@ class EcoStore:
             await self.flush_async()
 
     def _dump(self) -> str:
-        return json.dumps(self.data, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps({k: _eco_slim(v) for k, v in self.data.items()}, ensure_ascii=False, separators=(",", ":"))
 
     def _write(self, payload: str) -> None:
         with self._lock:
