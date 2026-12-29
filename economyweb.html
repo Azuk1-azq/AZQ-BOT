@@ -352,6 +352,7 @@ tr:hover td { background: var(--soft); }
   .order { grid-template-columns: 1fr; }
   .grid4 { grid-template-columns: 1fr 1fr; }
 }
+.ic { display: inline-block; width: 1em; height: 1em; vertical-align: -0.125em; }
 </style>
 </head>
 <body>
@@ -392,7 +393,9 @@ tr:hover td { background: var(--soft); }
 <script>
 const $ = s => document.querySelector(s);
 const Q = new URLSearchParams(location.search);
-const GID = Q.get("g") || "", TOKEN = Q.get("t") || "";
+const GID = Q.get("g") || "";
+let joinCode = new URLSearchParams(location.hash.slice(1)).get("join");
+history.replaceState(null, "", location.pathname + "?g=" + encodeURIComponent(GID));
 const S = {snap: null, me: null, bj: null, tab: "market", tradeSym: "", timer: null};
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const EMOJI_RE = /[\u{1F000}-\u{1FAFF}\u{1F300}-\u{1F5FF}\u{1F600}-\u{1F64F}\u{FE0F}\u{200D}\u{2705}\u{26A0}\u{26AB}\u{2B00}-\u{2BFF}\u{2B50}]/gu;
@@ -402,9 +405,9 @@ const num = v => { v = Number(v || 0); return v.toLocaleString("ja-JP", (v !== 0
 const px = (v, sym) => sym + " " + Number(v || 0).toLocaleString("ja-JP", {maximumFractionDigits: 2});
 const cls = v => v > 0 ? "up" : v < 0 ? "down" : "flat";
 const sign = v => (v > 0 ? "+" : "") + Number(v || 0).toLocaleString("ja-JP", {maximumFractionDigits: 2});
-const icon = id => `<svg class="ic"><use href="#${id}"/></svg>`;
-const api = (p, o = {}) => fetch(p, Object.assign({credentials: "omit", cache: "no-store"}, o));
-const post = body => api(`/api/eco/${GID}?t=${encodeURIComponent(TOKEN)}`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+const icon = () => "";   // SVGスプライト未定義のため何も出さない(以前は<svg>が300x150で描画されヘッダーが崩れていた)
+const api = (p, o = {}) => fetch(p, Object.assign({credentials: "same-origin", cache: "no-store"}, o));
+const post = body => api(`/api/eco/${GID}`, {method: "POST", headers: {"Content-Type": "application/json", "X-Requested-With":"azq-eco"}, body: JSON.stringify(body)});
 function spark(hist) {
   const w = 110, h = 30, a = (hist || []).slice(-30).map(Number);
   if (a.length < 2) a.push(a[0] || 0, a[0] || 0);
@@ -416,7 +419,8 @@ function spark(hist) {
 function setMsg(id, text, ok) { const el = document.getElementById(id); if (!el) return alert(clean(text) || ""); el.innerHTML = md(text) || ""; el.className = "msg " + (ok ? "ok" : "ng"); }
 async function load(silent) {
   try {
-    const res = await api(`/api/eco/${GID}?t=${encodeURIComponent(TOKEN)}`);
+    const res = await api(`/api/eco/${GID}`);
+    if (res.status === 401) { $("#tabsBody").classList.add("hidden"); $("#load").classList.remove("hidden"); $("#load").textContent="Discordで /economyweb を再実行してください。"; return; }
     if (res.status === 404) { $("#load").textContent = "サーバーが見つかりません。(BOTがそのサーバーに参加している必要があります)"; return; }
     if (!res.ok) { $("#load").textContent = "読み込めませんでした(" + res.status + ")"; return; }
     const d = await res.json();
@@ -426,7 +430,7 @@ async function load(silent) {
     $("#load").classList.add("hidden"); $("#tabsBody").classList.remove("hidden");
     $("#srvName").textContent = "— " + d.name;
     $("#who").innerHTML = d.user ? icon("i-user") + ` ${esc(d.user)}` : icon("i-eye") + " 閲覧モード(/economyweb で自分用リンクを取得)";
-    if (!d.user || !TOKEN) { $("#banner").classList.remove("hidden"); $("#banner").innerHTML = icon("i-eye") + " <b>閲覧モード</b>です。Discordで <code>/economyweb</code> を実行して自分専用のリンクを取得すると、株の売買・ギャンブル・借金の返済ができます。"; }
+    if (!d.user) { $("#banner").classList.remove("hidden"); $("#banner").innerHTML = icon("i-eye") + " <b>閲覧モード</b>です。Discordで <code>/economyweb</code> を実行して自分専用のリンクを取得すると、株の売買・ギャンブル・借金の返済ができます。"; }
     else $("#banner").classList.add("hidden");
     drawHeader(); draw();
   } catch (e) { $("#load").textContent = "サーバーに接続できませんでした。"; }
@@ -921,8 +925,19 @@ document.querySelector(".tabs").addEventListener("click", e => { const b = e.tar
 $("#rfBtn").onclick = () => load(true);
 $("#autoRf").onchange = () => { if (S.timer) { clearInterval(S.timer); S.timer = null; } if ($("#autoRf").checked) S.timer = setInterval(() => { if ($("#autoRf").checked) load(true); }, 60000); };
 S.timer = setInterval(() => { if ($("#autoRf").checked) load(true); }, 60000);
-if (!GID) { $("#load").textContent = "URLにサーバーIDがありません。Discordの /economyweb から開いてください。"; }
-else load(false);
+if (!/^[0-9]{1,20}$/.test(GID)) { $("#load").textContent = "URLにサーバーIDがありません。Discordの /economyweb から開いてください。"; }
+else (async function start(){
+  try {
+    if (joinCode) {
+      const res = await api('/api/eco/'+GID+'/session', {method:'POST',
+        headers:{'Content-Type':'application/json','X-Requested-With':'azq-eco'},
+        body: JSON.stringify({code:joinCode})});
+      joinCode = null;
+      if (!res.ok) throw Error();
+    }
+    await load(false);
+  } catch { $("#load").textContent = "Discordで /economyweb を再実行してください。"; }
+})();
 </script>
 </body>
 </html>
