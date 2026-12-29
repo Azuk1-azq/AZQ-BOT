@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Discord認証Botの使い方｜認証パネルの設置と設定 - AZQ BOT</title>
+<meta name="description" content="Discordの認証パネルを無料で設置できるAZQ BOT（Azqbot）の使い方。ボタン・計算・画像・Webの4方式の選び方、設定手順、サブ垢やVPN対策を実際の画面で説明します。">
+<link rel="canonical" href="https://sys.azuk1.com/verification/">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="AZQ BOT">
+<meta property="og:title" content="Discord認証Botの使い方｜認証パネルの設置と設定 - AZQ BOT">
+<meta property="og:description" content="Discordの認証パネルを無料で設置できるAZQ BOT（Azqbot）の使い方。ボタン・計算・画像・Webの4方式の選び方、設定手順、サブ垢やVPN対策を実際の画面で説明します。">
+<meta property="og:url" content="https://sys.azuk1.com/verification/">
+<meta property="og:image" content="https://sys.azuk1.com/img/verify-panel.webp">
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../feature.css">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "AZQ BOT", "item": "https://sys.azuk1.com/"}, {"@type": "ListItem", "position": 2, "name": "メンバー認証", "item": "https://sys.azuk1.com/verification/"}]}</script>
+</head>
+<body class="fp">
+<header class="top"><nav class="nav"><a class="logo" href="../">AZQ BOT</a>
+<div class="links"><a href="../verification/">メンバー認証</a><a href="../anti-raid/">荒らし対策</a><a class="opt" href="../#commands">コマンド</a><a class="opt" href="../#faq">FAQ</a><a class="opt" href="https://discord.gg/tAKTK9MYdc" rel="noopener" target="_blank">サポート</a><a class="btn alt opt" href="https://discord.com/oauth2/authorize?client_id=1556124525459013713&amp;permissions=1099780189206&amp;integration_type=0&amp;scope=bot+applications.commands">サーバーに導入する</a></div></nav></header>
+<main class="wrap">
+<div class="crumb"><a href="../">AZQ BOT</a> › メンバー認証</div>
+<div class="hero"><div>
+<h1><span>Discordの</span><span>認証パネルを、</span><span>コマンド1つで設置</span></h1>
+<p class="lead">AZQ BOT（Azqbot）は、参加した人に認証ボタンを出し、通過した人にだけロールを付けるDiscord Botです。ボタン、計算、画像、Webの4方式から選べます。</p>
+<div class="btns"><a class="btn" href="https://discord.com/oauth2/authorize?client_id=1556124525459013713&amp;permissions=1099780189206&amp;integration_type=0&amp;scope=bot+applications.commands">サーバーに導入する</a><a href="#setup">設定手順を見る</a></div></div>
+<figure class="shot stage"><img src="../img/verify-panel.webp" width="620" height="384" alt="Discordの認証チャンネルに設置したAZQ BOTのメンバー認証パネル。緑色の「認証する」ボタンがある"><figcaption>サポートサーバーで実際に使っている認証パネル</figcaption></figure></div>
+<section>
+<h2>Web認証の流れ</h2>
+<p>AZQ BOTのサポートサーバーで使っている、Web認証の実際の画面です。</p>
+<ol class="flow">
+<li><h3>1. パネルのボタンを押す</h3><p>文面とボタン名は <code>/verify text</code> で変えられます。</p><figure class="shot"><img src="../img/verify-button.webp" width="320" height="78" loading="lazy" alt="認証パネルの緑色の「認証する」ボタン"></figure></li>
+<li><h3>2. 本人専用のリンクが届く</h3><p>押した人にだけ見えるメッセージです。リンクは10分で切れます。</p><figure class="shot"><img src="../img/verify-link.webp" width="620" height="290" loading="lazy" alt="押した本人にだけ表示される「Webで認証する」ボタン。10分間有効と書かれている"></figure></li>
+<li><h3>3. ブラウザで確認する</h3><p>チェックを入れて「認証する」を押すと、Discordのロールが付きます。</p><figure class="shot"><img src="../img/verify-web.webp" width="720" height="702" loading="lazy" alt="auth.azuk1.comの認証ページ。reCAPTCHAのチェックボックスと「認証する」ボタンがある"></figure></li>
+</ol>
+</section>
+<section>
+<h2>4つの認証方式の選び方</h2>
+<p>厳しくするほど、普通の参加者の手間も増えます。まずボタンで始め、荒らしが来るようになったら画像かWebに上げるのが無理のない順番です。方式は <code>/verify set</code> であとから変えられます。</p>
+<table><thead><tr><th>方式</th><th>参加者がすること</th><th>向いている場面</th></tr></thead><tbody>
+<tr><th>ボタン</th><td data-l="すること">ボタンを1回押す</td><td data-l="向く場面">身内のサーバー、ルールを読んだ確認</td></tr>
+<tr><th>計算</th><td data-l="すること">「23 + 5」のような1問に答える</td><td data-l="向く場面">手間を抑えて、単純な自動参加を減らしたい</td></tr>
+<tr><th>画像</th><td data-l="すること">画像の5文字を3分以内に入力する</td><td data-l="向く場面">招待リンクを公開しているサーバー</td></tr>
+<tr><th>Web</th><td data-l="すること">ブラウザで開き、チェックを入れる</td><td data-l="向く場面">VPNやサブアカウントでの参加も減らしたい</td></tr>
+</tbody></table>
+</section>
+<section id="setup">
+<h2>設定手順</h2>
+<p>順番が大切です。先に <code>@everyone</code> の閲覧をオフにすると、今いるメンバーまでチャンネルが見えなくなります。</p>
+<ol class="setup">
+<li><h3>BOTのロールを上に移す</h3><p>サーバー設定の「ロール」で、BOTのロールを認証後に付けるロールより上に置きます。下にあるとロールを付けられません。</p></li>
+<li><h3>パネルを設置する</h3><p>認証用のチャンネルと、付けるロールを選びます。方式を省くとボタン認証になります。</p><code class="cmdline">/verify setup channel:#認証 role:@メンバー mode:Web認証(ブラウザで確認)</code></li>
+<li><h3>今いるメンバーを認証済みにする</h3><p>認証待ち以外の全員にロールを付けます。1回で1,500人までなので、超える場合は5分以上あけて繰り返します。</p><code class="cmdline">/verify bulk_approve confirm:True</code></li>
+<li><h3>チャンネルの権限を変える</h3><p>認証ロールに普段のチャンネルの閲覧を許可してから、<code>@everyone</code> の閲覧を認証チャンネルだけにします。</p></li>
+<li><h3>別のアカウントで試す</h3><p>管理者は権限に関係なく全チャンネルが見えるので、確認には向きません。設定の状態は <code>/verify status</code> で見られます。</p></li>
+</ol>
+</section>
+<section>
+<h2>すり抜けを減らす追加設定</h2>
+<p>どれも <code>/verify set</code> で、必要なものだけ有効にできます。</p>
+<table><thead><tr><th>減らしたいもの</th><th>設定</th><th>動き</th></tr></thead><tbody>
+<tr><th>作りたてのアカウント</th><td data-l="設定"><code>min_account_days</code></td><td data-l="動き">作成から指定した日数がたつまで認証できない</td></tr>
+<tr><th>放置</th><td data-l="設定"><code>kick_minutes</code></td><td data-l="動き">指定した分数以内に認証しない人をキック</td></tr>
+<tr><th>自動回答</th><td data-l="設定"><code>bot_check</code></td><td data-l="動き">早すぎる回答を失敗にし、新しいアカウントには画像認証を出す</td></tr>
+<tr><th>まとめて参加</th><td data-l="設定"><code>block_cluster</code></td><td data-l="動き">作成時刻が近いアカウントが続けて参加したら、承認待ちにする</td></tr>
+<tr><th>VPN・サブ垢（サブアカウント）</th><td data-l="設定"><code>block_vpn</code> <code>block_alt_ip</code></td><td data-l="動き">Web認証のときだけ働く。初期設定でオン</td></tr>
+</tbody></table>
+<div class="note"><p>回線の判定は推測です。学校、会社、家族で同じ回線を使っていると、問題のない人も承認待ちになることがあります。そのときは <code>/verify approve</code> で通してください。</p></div>
+</section>
+<section>
+<h2>Web認証を作った理由</h2>
+<div class="prose"><p>AZQ BOTは、運営で本当に欲しい機能を1つにまとめたBotが見つからなかったので、自分で作り始めました。その中で一番大変だったのが、この認証パネルです。</p>
+<p>Discordの中だけで終わらせず、Webページで確認した結果をDiscord側に正しく戻す必要があり、2つをつなぐ作業に時間がかかりました。開発の裏側は<a href="https://www.azuk1.com/works/azq-bot">開発ノート</a>に書いています。</p></div>
+</section>
+<section>
+<h2>よくある質問</h2>
+<details><summary>認証してもロールが付きません</summary><p>BOTのロールが認証ロールより下にあるか、BOTに「ロールの管理」権限がない場合がほとんどです。管理者権限やキックなどの強い権限を持つロールは、安全のため認証ロールに使えません。</p></details>
+<details><summary>答えを間違えるとどうなりますか？</summary><p>初期設定では3回間違えると10分間認証できなくなります。回数、時間、キックするかどうかは <code>/verify set</code> で変えられます。</p></details>
+<details><summary>IPアドレスは保存されますか？</summary><p>そのままの形では保存しません。同じ回線の判定が有効なサーバーでは、元に戻せない値（ハッシュ）に変えて保存し、管理者は <code>/verify clearips</code> で全部消せます。Web認証のページではGoogleのreCAPTCHAも読み込みます。詳しくは<a href="../privacy.html">プライバシーポリシー</a>をご覧ください。</p></details>
+<details><summary>短時間に大量の参加があったときは？</summary><p>初期設定では10秒以内に5人参加すると、10分間だけ認証を自動で強くします。くわしくは<a href="../anti-raid/">荒らし対策のページ</a>で説明しています。</p></details>
+</section>
+<section>
+<div class="cta"><h2>サーバーに入れて試す</h2>
+<p>無料で使えます。導入前に<a href="../terms.html">利用規約</a>と<a href="../privacy.html">プライバシーポリシー</a>をご確認ください。</p>
+<div class="btns"><a class="btn" href="https://discord.com/oauth2/authorize?client_id=1556124525459013713&amp;permissions=1099780189206&amp;integration_type=0&amp;scope=bot+applications.commands">サーバーに導入する</a><a href="https://discord.gg/tAKTK9MYdc" rel="noopener" target="_blank">サポートサーバーで質問する</a></div></div>
+</section>
+<footer><a href="../">AZQ BOT トップ</a>　<a href="../patchnote/index.html">パッチノート</a>　<a href="https://www.azuk1.com/works/azq-bot">開発ノート</a>　<a href="https://github.com/Azuk1-azq/AZQ-BOT" rel="noopener" target="_blank">GitHub</a><p class="fbot">AZQ BOT は非公式のBotであり、Discord Inc. とは関係ありません。</p></footer>
+</main>
+</body>
+</html>

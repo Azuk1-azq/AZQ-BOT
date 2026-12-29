@@ -1,17 +1,22 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <url><loc>https://bot.azuk1.com/</loc><lastmod>2026-11-08</lastmod></url>
-  <url><loc>https://bot.azuk1.com/patchnote/</loc><lastmod>2026-11-08</lastmod></url>
-  <url><loc>https://bot.azuk1.com/patchnote/2.3.html</loc><lastmod>2026-11-08</lastmod></url>
-  <url><loc>https://bot.azuk1.com/patchnote/2.2.html</loc><lastmod>2026-11-08</lastmod></url>
-  <url><loc>https://bot.azuk1.com/patchnote/2.1.html</loc><lastmod>2026-11-07</lastmod></url>
-  <url><loc>https://bot.azuk1.com/patchnote/1.10.html</loc><lastmod>2026-10-22</lastmod></url>
-  <url><loc>https://bot.azuk1.com/patchnote/1.9.html</loc><lastmod>2026-10-22</lastmod></url>
-  <url><loc>https://bot.azuk1.com/patchnote/1.8.html</loc><lastmod>2026-10-22</lastmod></url>
-  <url><loc>https://bot.azuk1.com/patchnote/1.7.html</loc><lastmod>2026-10-22</lastmod></url>
-  <url><loc>https://bot.azuk1.com/patchnote/1.6.html</loc><lastmod>2026-10-11</lastmod></url>
-  <url><loc>https://bot.azuk1.com/patchnote/1.5.html</loc><lastmod>2026-10-11</lastmod></url>
-  <url><loc>https://bot.azuk1.com/terms.html</loc><lastmod>2026-11-08</lastmod></url>
-  <url><loc>https://bot.azuk1.com/privacy.html</loc><lastmod>2026-11-08</lastmod></url>
-  <url><loc>https://bot.azuk1.com/contact.html</loc><lastmod>2026-11-08</lastmod></url>
+  <url><loc>https://sys.azuk1.com/</loc><lastmod>2026-12-29</lastmod></url>
+  <url><loc>https://sys.azuk1.com/verification/</loc><lastmod>2026-12-29</lastmod></url>
+  <url><loc>https://sys.azuk1.com/anti-raid/</loc><lastmod>2026-12-29</lastmod></url>
+  <url><loc>https://sys.azuk1.com/contact.html</loc><lastmod>2026-11-08</lastmod></url>
+  <url><loc>https://sys.azuk1.com/patchnote/</loc><lastmod>2026-11-08</lastmod></url>
+  <url><loc>https://sys.azuk1.com/patchnote/1.10.html</loc><lastmod>2026-10-22</lastmod></url>
+  <url><loc>https://sys.azuk1.com/patchnote/1.5.html</loc><lastmod>2026-10-11</lastmod></url>
+  <url><loc>https://sys.azuk1.com/patchnote/1.6.html</loc><lastmod>2026-10-11</lastmod></url>
+  <url><loc>https://sys.azuk1.com/patchnote/1.7.html</loc><lastmod>2026-10-22</lastmod></url>
+  <url><loc>https://sys.azuk1.com/patchnote/1.8.html</loc><lastmod>2026-10-22</lastmod></url>
+  <url><loc>https://sys.azuk1.com/patchnote/1.9.html</loc><lastmod>2026-10-22</lastmod></url>
+  <url><loc>https://sys.azuk1.com/patchnote/2.1.html</loc><lastmod>2026-11-07</lastmod></url>
+  <url><loc>https://sys.azuk1.com/patchnote/2.2.html</loc><lastmod>2026-11-08</lastmod></url>
+  <url><loc>https://sys.azuk1.com/patchnote/2.3.html</loc><lastmod>2026-11-08</lastmod></url>
+  <url><loc>https://sys.azuk1.com/patchnote/2.4.html</loc></url>
+  <url><loc>https://sys.azuk1.com/patchnote/2.45.html</loc></url>
+  <url><loc>https://sys.azuk1.com/patchnote/2.5.html</loc></url>
+  <url><loc>https://sys.azuk1.com/privacy.html</loc><lastmod>2026-11-08</lastmod></url>
+  <url><loc>https://sys.azuk1.com/terms.html</loc><lastmod>2026-11-08</lastmod></url>
 </urlset>

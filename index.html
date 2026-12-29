@@ -3,7 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AZQ BOT - サーバー管理Discord Bot</title>
+<title>AZQ BOT（Azqbot）公式 - サーバー管理Discord Bot</title>
+<meta name="description" content="AZQ BOT（Azqbot）は、荒らし対策・メンバー認証・サポートチケット・ロールパネルをまとめた無料のDiscord Botです。導入方法、コマンド、保存するデータを公開しています。">
+<link rel="canonical" href="https://sys.azuk1.com/">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -15,7 +17,7 @@
 <div class="band"><div class="hgrid"><div>
 <a class="latest" href="patchnote/2.5.html">v2.5 セキュリティアップデートと新コマンドの追加</a>
 <h1>AZQ BOT</h1>
-<p class="lead">荒らし対策・メンバー認証・サポートチケットをひとつにまとめたDiscord Bot。</p>
+<p class="lead">AZQ BOT（Azqbot）は、荒らし対策・メンバー認証・サポートチケットをひとつにまとめたDiscord Botです。</p>
 <div class="btns"><a class="btn" href="https://discord.com/oauth2/authorize?client_id=1556124525459013713&amp;permissions=1099780189206&amp;integration_type=0&amp;scope=bot+applications.commands">サーバーに導入する</a><a class="btn alt" href="../patchnote/index.html">パッチノートを見る</a><a href="https://github.com/Azuk1-azq/AZQ-BOT/blob/main/bot.py" rel="noopener">コードをダウンロード</a></div>
 <span class="sub"><a href="terms.html">利用規約</a>と<a href="privacy.html">プライバシーポリシー</a>に同意のうえ導入してください</span>
 <div class="badges"><span> Discord認証済みBot</span><span> オープンソース</span><span> 必要な権限だけ要求</span><span> 管理者だけが設定を変更</span></div>
@@ -40,12 +42,14 @@
 
 <div class="fb">
 <div><h3>荒らし対策</h3><p>連投・同一メッセージ・メンション爆撃・招待リンク・NGワード・レイド(大量参加)を自動検知し、削除や処置を行います。連投した人にだけ隔離ロールか低速モードをかけられ、<code>.gg/xxx</code> や <code>ttps://</code> のように崩した招待リンクも検知します。</p>
+<p><a href="anti-raid/">荒らし対策の基準と設定方法</a></p>
 <div class="chips"><span>連投</span><span>同一投稿</span><span>メンション爆撃</span><span>招待リンク</span><span>NGワード</span><span>レイド検知</span></div></div>
 <figure class="vis"><div class="dc"><div><div class="who">AZQ BOT<span class="tag">BOT</span></div>
 <div class="emb red"><h4>レイドを検知しました</h4><p>短時間に大量の参加がありました。メンバー認証を自動で強化しています。</p></div></div></div><figcaption>Fig 1 — レイド検知時の動作イメージ</figcaption></figure>
 </div>
 <div class="fb rev">
 <div><h3>メンバー認証</h3><p>参加したメンバーに認証を行わせ、通過した人だけにロールを付与します。<code>/verify setup</code> で設置でき、荒らし・BOT対策に使えます。</p>
+<p><a href="verification/">メンバー認証の使い方と設定手順</a></p>
 <div class="chips"><span>ボタン認証</span><span>計算認証</span><span>画像CAPTCHA</span><span>未認証ロール</span><span>アカウント年齢制限</span><span>未認証キック</span><span>レイド時に自動強化</span><span>ロボット確認の強化</span><span>Web認証(BOT自身が配信)</span><span>VPN・プロキシの回線を排除</span><span>同じ回線のサブ垢を検出</span><span>サブ垢の疑いを検出(デフォルトアイコン・再参加・集団参加)</span></div></div>
 <figure class="vis"><div class="dc"><div><div class="who">AZQ BOT<span class="tag">BOT</span></div>
 <div class="emb"><h4>メンバー認証</h4><p>下のボタンを押して認証を完了してください。</p><div class="dbtns"><span class="db ok">認証する</span></div></div></div></div><figcaption>Fig 2 — 認証パネルのイメージ</figcaption></figure>
@@ -241,7 +245,7 @@
 </section>
 <footer><div class="fgrid">
 <div class="fbrand"><span class="logo">AZQ BOT</span><p>荒らし対策・メンバー認証・サポートチケットをひとつにまとめたDiscord Bot。</p></div>
-<div><h5>プロダクト</h5><a href="#features">機能</a><a href="#commands">コマンド</a><a href="#trust">安全性</a><a href="#faq">FAQ</a></div>
+<div><h5>プロダクト</h5><a href="verification/">メンバー認証</a><a href="anti-raid/">荒らし対策</a><a href="#features">機能</a><a href="#commands">コマンド</a><a href="#trust">安全性</a><a href="#faq">FAQ</a></div>
 <div><h5>リソース</h5><a href="../patchnote/index.html">パッチノート</a><a href="https://github.com/Azuk1-azq/AZQ-BOT" rel="noopener" target="_blank">GitHub</a><a href="https://discord.gg/tAKTK9MYdc" rel="noopener" target="_blank">サポートサーバー</a></div>
 <div><h5>法務</h5><a href="terms.html">利用規約</a><a href="privacy.html">プライバシーポリシー</a></div>
 </div><div class="fbot">AZQ BOT は非公式のBotであり、Discord Inc. とは関係ありません。画面は動作イメージです。</div></footer>

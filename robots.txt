@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://sys.azuk1.com/sitemap.xml

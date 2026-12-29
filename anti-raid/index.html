@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Discord荒らし対策Bot｜連投・招待リンク・レイドを自動検知 - AZQ BOT</title>
+<meta name="description" content="Discordの連投、メンション爆撃、招待リンク、大量参加を自動で止める無料のAZQ BOT（Azqbot）。初期設定の基準と処置、最初にする設定、レイド時の動き方を説明します。">
+<link rel="canonical" href="https://sys.azuk1.com/anti-raid/">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="AZQ BOT">
+<meta property="og:title" content="Discord荒らし対策Bot｜連投・招待リンク・レイドを自動検知 - AZQ BOT">
+<meta property="og:description" content="Discordの連投、メンション爆撃、招待リンク、大量参加を自動で止める無料のAZQ BOT（Azqbot）。初期設定の基準と処置、最初にする設定、レイド時の動き方を説明します。">
+<meta property="og:url" content="https://sys.azuk1.com/anti-raid/">
+<meta property="og:image" content="https://sys.azuk1.com/img/dashboard-log.webp">
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../feature.css">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "AZQ BOT", "item": "https://sys.azuk1.com/"}, {"@type": "ListItem", "position": 2, "name": "荒らし対策", "item": "https://sys.azuk1.com/anti-raid/"}]}</script>
+</head>
+<body class="fp">
+<header class="top"><nav class="nav"><a class="logo" href="../">AZQ BOT</a>
+<div class="links"><a href="../verification/">メンバー認証</a><a href="../anti-raid/">荒らし対策</a><a class="opt" href="../#commands">コマンド</a><a class="opt" href="../#faq">FAQ</a><a class="opt" href="https://discord.gg/tAKTK9MYdc" rel="noopener" target="_blank">サポート</a><a class="btn alt opt" href="https://discord.com/oauth2/authorize?client_id=1556124525459013713&amp;permissions=1099780189206&amp;integration_type=0&amp;scope=bot+applications.commands">サーバーに導入する</a></div></nav></header>
+<main class="wrap">
+<div class="crumb"><a href="../">AZQ BOT</a> › 荒らし対策</div>
+<div class="hero"><div>
+<h1><span>Discordの荒らしを、</span><span>投稿と参加の</span><span>両方で止める</span></h1>
+<p class="lead">AZQ BOT（Azqbot）は、連投、メンション爆撃、招待リンク、大量参加を自動で検知するDiscord Botです。導入した時点で、基本の荒らし対策が動きます。</p>
+<div class="btns"><a class="btn" href="https://discord.com/oauth2/authorize?client_id=1556124525459013713&amp;permissions=1099780189206&amp;integration_type=0&amp;scope=bot+applications.commands">サーバーに導入する</a><a href="#setup">設定手順を見る</a></div></div>
+<figure class="shot stage"><div class="log"><b>🚨 レイドの疑い</b><p>10秒以内に5人が参加しました。</p><p>🔐 認証を10分間 自動で強化しました（画像認証 + アカウント作成7日以上）。</p></div><div class="log"><b>🛡️ AutoMod 発動</b><p>理由：招待リンクの投稿（回避表記を含む）</p><p>処置：削除（警告 1/3）</p></div><figcaption>ログチャンネルに届く通知の例（表示を簡略化）</figcaption></figure></div>
+<section>
+<h2>何を、どこで止めるか</h2>
+<p>初期設定の基準です。ふつうの会話で誤って反応するようなら、数字を上げて調整できます。</p>
+<table><thead><tr><th>検知するもの</th><th>初期の基準</th><th>処置</th></tr></thead><tbody>
+<tr><th>連投</th><td data-l="基準">6秒以内に5件</td><td data-l="処置">まとめて削除し、本人だけ10分間の低速モード</td></tr>
+<tr><th>同じ文の連続</th><td data-l="基準">30秒以内に3件</td><td data-l="処置">3件目を削除し、本人だけ10分間の低速モード</td></tr>
+<tr><th>メンション爆撃</th><td data-l="基準">1件に5つ以上</td><td data-l="処置">削除し、すぐ10分間のタイムアウト</td></tr>
+<tr><th>招待リンク</th><td data-l="基準">1件でも</td><td data-l="処置">削除。5分間に違反3回で10分間のタイムアウト</td></tr>
+<tr><th>NGワード</th><td data-l="基準">登録した言葉</td><td data-l="処置">招待リンクと同じ</td></tr>
+<tr><th>大量参加</th><td data-l="基準">10秒以内に5人</td><td data-l="処置">ログに通知し、メンバー認証が有効なら10分間強化</td></tr>
+</tbody></table>
+<div class="note"><p>管理者と「メッセージの管理」権限を持つ人、ほかのBOTの投稿は対象外です。管理者のアカウントで試しても反応しません。</p></div>
+</section>
+<section>
+<h2>連投した人だけを遅くする</h2>
+<div class="prose"><p>チャンネル全体を低速モードにすると、荒らしと関係のない人まで話せなくなります。AZQ BOTは連投した本人だけを、10秒に1回しか投稿できない状態にします。</p>
+<p>発言そのものを止めたいときは、隔離ロールを使えます。次のコマンドで「隔離」ロールを作り、各チャンネルで発言できない設定まで済ませます。以後、連投した人には10分間このロールが付きます。</p>
+<code class="cmdline">/config isolate_role create:True</code></div>
+</section>
+<section>
+<h2>崩して書いた招待リンクも見つける</h2>
+<div class="prose"><p>招待リンクの禁止は、全角文字や空白を混ぜるだけで抜けられることがあります。AZQ BOTは文字の表記をそろえてから判定するので、次のような書き方も招待リンクとして扱います。</p></div>
+<ul class="plain"><li>全角で書いた <code>ｄｉｓｃｏｒｄ．ｇｇ／</code></li><li>間を空けた <code>d i s c o r d . g g /</code></li><li>前半を省いた <code>.gg/</code></li></ul>
+<div class="note"><p>招待リンクの禁止は最初からオンです。宣伝用チャンネルがあるなら、<code>/config automod_ignore action:add channel:#宣伝</code> で先に除外してください。</p></div>
+</section>
+<section id="setup">
+<h2>導入したら最初にする設定</h2>
+<div class="pair"><ol class="setup">
+<li><h3>ログの送り先を決める</h3><p>大量参加の通知はログチャンネルに届きます。決めておかないと気づけません。管理者だけが見られる場所にしてください。</p><code class="cmdline">/config log_channel channel:#管理ログ</code></li>
+<li><h3>NGワードを登録する</h3><code class="cmdline">/config ngword action:add word:禁止したい言葉</code></li>
+<li><h3>基準を調整する</h3><p>会話の速いサーバーなら、連投の件数を少し上げます。</p><code class="cmdline">/config automod_set setting:spam_count value:7</code></li>
+<li><h3>メンバー認証と組み合わせる</h3><p>大量参加のときの自動強化は、<a href="../verification/">メンバー認証</a>を設置しているサーバーで働きます。</p></li>
+</ol>
+<figure class="shot stage"><img src="../img/dashboard-log.webp" width="720" height="640" loading="lazy" alt="AZQ BOTのダッシュボード。基本、荒らし対策、認証、チケットのタブと、ログチャンネルを選ぶ欄がある"><figcaption>コマンドのほか、<code>/web</code> で開くダッシュボードからも設定できます</figcaption></figure></div>
+</section>
+<section>
+<h2>大量参加が起きたときの動き方</h2>
+<div class="prose"><p>AZQ BOTは、参加した人を自動で全員キックすることはしません。同じ時間に普通の参加者が混ざっていることがあるからです。入口を狭くして時間を稼ぐので、その間に人の目で判断してください。</p></div>
+<ol class="setup">
+<li><h3>警戒を手動で延ばす</h3><p>自動の強化は10分で切れます。続きそうなら時間を指定します。</p><code class="cmdline">/verify raid enabled:True minutes:60</code></li>
+<li><h3>荒らされているチャンネルを閉じる</h3><p><code>/lock</code> で閉じ、落ち着いたら <code>/unlock</code> で戻します。</p></li>
+<li><h3>投稿を消して対処する</h3><p><code>/purge</code> でまとめて削除し、荒らした人は <code>/ban</code> や <code>/timeout</code> で対処します。</p></li>
+</ol>
+</section>
+<section>
+<h2>よくある質問</h2>
+<details><summary>荒らし対策だけ止められますか？</summary><p>止められます。<code>/config automod_set setting:enabled value:0</code> で、ほかの機能を残したままオフになります。</p></details>
+<details><summary>特定のチャンネルやロールを除外できますか？</summary><p><code>/config automod_ignore</code> で、チャンネルとロールのどちらも除外できます。</p></details>
+<details><summary>すべてのリンクを禁止できますか？</summary><p><code>/config automod_set setting:block_links value:1</code> で禁止できます。最初はオフです。</p></details>
+<details><summary>メッセージの内容は保存されますか？</summary><p>判定のために直近の投稿を短い時間メモリで扱うだけで、本文をデータベースには保存しません。ログチャンネルを設定した場合は、削除した投稿の内容がそのチャンネルに送られます。</p></details>
+</section>
+<section>
+<div class="cta"><h2>サーバーに入れて試す</h2>
+<p>無料で使えます。導入前に<a href="../terms.html">利用規約</a>と<a href="../privacy.html">プライバシーポリシー</a>をご確認ください。</p>
+<div class="btns"><a class="btn" href="https://discord.com/oauth2/authorize?client_id=1556124525459013713&amp;permissions=1099780189206&amp;integration_type=0&amp;scope=bot+applications.commands">サーバーに導入する</a><a href="https://discord.gg/tAKTK9MYdc" rel="noopener" target="_blank">サポートサーバーで質問する</a></div></div>
+</section>
+<footer><a href="../">AZQ BOT トップ</a>　<a href="../patchnote/index.html">パッチノート</a>　<a href="https://www.azuk1.com/works/azq-bot">開発ノート</a>　<a href="https://github.com/Azuk1-azq/AZQ-BOT" rel="noopener" target="_blank">GitHub</a><p class="fbot">AZQ BOT は非公式のBotであり、Discord Inc. とは関係ありません。</p></footer>
+</main>
+</body>
+</html>
