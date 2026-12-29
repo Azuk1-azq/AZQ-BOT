@@ -34,11 +34,13 @@ from urllib.parse import quote, urlparse
 import subprocess
 import sys
 
-for _mod, _pkg in (("discord", "discord.py>=2.4,<3"), ("PIL", "pillow"), ("yt_dlp", "yt-dlp"), ("nacl", "PyNaCl"), ("tzdata", "tzdata")):
-    try:
-        __import__(_mod)
-    except ImportError:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", _pkg])
+from contextlib import contextmanager
+from collections import OrderedDict
+from weakref import WeakValueDictionary
+from urllib.parse import parse_qs, urlsplit
+import sqlite3
+import tempfile
+# 依存関係はデプロイ時に管理する。起動中にはインストールしない。
 
 import discord
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -69,7 +71,9 @@ RECAPTCHA_READY = bool(RECAPTCHA_SITE_KEY and RECAPTCHA_SECRET_KEY)
 RECAPTCHA_VERIFY_URL = "https://www.google.com/recaptcha/api/siteverify"
 VPN_LIST_URLS = [u for u in (os.getenv("VPN_LIST_URLS") or
                              "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt,"
-                             "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/datacenter/ipv4.txt").split(",") if u.strip()]
+                             "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/datacenter/ipv4.txt,"
+                             "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv6.txt,"
+                             "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/datacenter/ipv6.txt").split(",") if u.strip()]
 VPN_LIST_AUTO = os.getenv("VPN_LIST_AUTO", "1") != "0"
 # IPの国とブラウザのタイムゾーンが食い違ったらVPN扱いにする(0で無効。CF_PROXY=1 のときだけ働く)
 GEO_TZ_CHECK = os.getenv("GEO_TZ_CHECK", "1") != "0"
@@ -89,6 +93,8 @@ INVITE_RE = re.compile(r"(?:discord\.gg|discord(?:app)?\.com/invite)/[\w-]+", re
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36"
 
 LOG_FORMAT = "%(asctime)s.%(msecs)03d [%(levelname)-8s] %(name)s [%(filename)s:%(lineno)d %(funcName)s] %(message)s"
+if os.name == "posix":
+    os.umask(0o077)
 LOG_HANDLERS = [logging.StreamHandler()]
 try:
     LOG_HANDLERS.append(logging.handlers.RotatingFileHandler(
@@ -98,6 +104,60 @@ except OSError:
     pass
 logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt="%Y-%m-%d %H:%M:%S", handlers=LOG_HANDLERS)
 log = logging.getLogger("azqbot")
+
+class _PrivateLog(logging.Filter):
+    def filter(self, record):
+        if record.name.startswith(("discord.gateway", "discord.voice_state", "discord.player")):
+            if record.levelno < logging.WARNING:
+                return False
+        if record.exc_info or record.name.startswith(("discord.", "aiohttp.", "asyncio")):
+            kind = record.exc_info[0].__name__ if record.exc_info and record.exc_info[0] else record.levelname
+            record.msg, record.args = "event=%s", (kind,)
+            record.exc_info = record.exc_text = record.stack_info = None
+        try:
+            msg = record.getMessage()
+        except (TypeError,ValueError):
+            msg = "log format error"
+        for val in (TOKEN, CLIENT_SECRET, RECAPTCHA_SECRET_KEY):
+            if val and val in msg:
+                msg = msg.replace(val, "[redacted]")
+        record.msg = re.sub(r'https?://\S+', '[URL]', msg).replace('\n',' ').replace('\r',' ')[:700]
+        record.args = ()
+        return True
+
+for handler in LOG_HANDLERS:
+    handler.addFilter(_PrivateLog())
+
+_locks = WeakValueDictionary()
+def _lock_for(*key):
+    return _locks.setdefault(key, asyncio.Lock())
+
+_limits = defaultdict(OrderedDict)
+def _admit(group, key, maximum, seconds=60):
+    entries = _limits[group]
+    now = time.monotonic()
+    while entries and next(iter(entries.values()))[0] <= now:
+        entries.popitem(last=False)
+    if key not in entries:
+        if len(entries) >= 12000:
+            entries.popitem(last=False)  # 満杯でも新しい利用者を締め出さない(古い記録から捨てる)
+        entries[key] = [now + seconds, 0]
+    if entries[key][1] >= maximum:
+        return False
+    entries[key][1] += 1
+    return True
+
+def _member_guard(fn):
+    @functools.wraps(fn)
+    async def guarded(*args, **kwargs):
+        obj = args[0]
+        if isinstance(obj, discord.Interaction):
+            gid, uid = obj.guild_id, obj.user.id
+        else:
+            gid, uid = obj.guild.id, obj.id
+        async with _lock_for("member", gid, uid):
+            return await fn(*args, **kwargs)
+    return guarded
 
 
 class _HideRemoteIP(logging.Filter):
@@ -110,6 +170,38 @@ class _HideRemoteIP(logging.Filter):
 
 
 logging.getLogger("aiohttp.server").addFilter(_HideRemoteIP())
+
+os.makedirs(DATA_DIR, exist_ok=True)
+def _single_instance_lock():
+    """同じデータフォルダで BOT を2つ同時に起動しない(二重応答・設定の上書きを防ぐ)。Windowsにも対応。"""
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+        fh = open(os.path.join(DATA_DIR, "bot.lock"), "a+b")
+        fh.seek(0)
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise SystemExit("別のインスタンスが起動中です")
+        return fh
+    fh = open(os.path.join(DATA_DIR, "bot.lock"), "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.seek(0)
+        pid = fh.read().strip()
+        detail = ""
+        raise SystemExit(
+            "すでに別のプロセスでこのBOTが起動しています。二重起動を防ぐため終了します。\n"
+            f"先に動いているプロセス: PID {pid or '不明'}" + (f"\n{detail}" if detail else "") + "\n"
+            "(止め方: systemd のサービスなら systemctl stop <サービス名> / 手動起動なら kill <PID>)")
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
+_instance_file = _single_instance_lock() if __name__ == "__main__" else None
 
 DEFAULTS = {
     "log_channel": None,
@@ -209,18 +301,72 @@ def deep_merge(base: dict, over: dict) -> dict:
 STORE_SAVE_DELAY = 1.5
 
 
-async def json_dump_chunked(obj, depth: int = 3, every: int = 64) -> str:
-    """大きな辞書をJSON文字列にする。一気に json.dumps するとその間BOT全体が止まる(C実装はGILを離さない)ため、
-    上位の階層を分けて直列化し、途中で何度もイベントループに制御を返す。
-    途中で別の処理がデータを書き換えても、書き換え側が save() を呼ぶので、次の保存で正しい内容に直る。"""
-    if depth <= 0 or not isinstance(obj, dict):
-        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+def _sync_parent(path):
+    if os.name == "posix":
+        fd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+async def json_dump_chunked(obj, depth=3, every=64):
+    # No coroutine interleaving inside one guild snapshot.
     parts = []
-    for i, (k, v) in enumerate(list(obj.items())):
-        parts.append(json.dumps(str(k), ensure_ascii=False) + ":" + await json_dump_chunked(v, depth - 1, every))
-        if i % every == every - 1:
-            await asyncio.sleep(0)
+    for key, data in list(obj.items()):
+        parts.append(json.dumps(str(key)) + ":" + json.dumps(data,ensure_ascii=False,separators=(",",":")))
+        await asyncio.sleep(0)
     return "{" + ",".join(parts) + "}"
+
+async def _write_economy(st):
+    # The coroutine is shielded by the caller. Serialize exactly one guild per turn.
+    tmp=st.path+".tmp"
+    with open(tmp,"wb") as f:
+        f.write(b"{")
+        for index,(gid,data) in enumerate(list(st.data.items())):
+            row=json.dumps(data,ensure_ascii=False,separators=(",",":")).encode()
+            f.write((b"," if index else b"")+json.dumps(gid).encode()+b":")
+            await asyncio.to_thread(f.write,row)
+            del row
+        f.write(b"}")
+        f.flush()
+        await asyncio.to_thread(os.fsync,f.fileno())
+    def publish():
+        with st._lock:
+            if os.path.exists(st.path):
+                backup=st.path+".bak"
+                shutil.copyfile(st.path,backup+".tmp")
+                os.replace(backup+".tmp",backup)
+            os.replace(tmp,st.path)
+            _sync_parent(st.path)
+    await asyncio.to_thread(publish)
+
+async def _flush_store(st):
+    async with st._flush_gate:
+        if not st._dirty:
+            return True
+        st._dirty = False
+        try:
+            watermark = _journal_watermark() if st is globals().get("eco") else None
+            if st is globals().get("eco"):
+                task = asyncio.create_task(_write_economy(st))
+            else:
+                payload = await json_dump_chunked(st.data)
+                task = asyncio.create_task(asyncio.to_thread(st._write, payload))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+            if watermark:
+                _prune_journal(watermark)
+            return True
+        except asyncio.CancelledError:
+            st._dirty = True
+            raise
+        except Exception:
+            st._dirty = True
+            log.exception("save failed")
+            return False
 
 
 class Store:
@@ -232,6 +378,7 @@ class Store:
         self._dirty = False
         self._task: Optional[asyncio.Task] = None
         self._write_lock = threading.Lock()
+        self._flush_gate = asyncio.Lock()
         if os.path.exists(self.path):
             try:
                 with open(self.path, encoding="utf-8") as f:
@@ -249,9 +396,9 @@ class Store:
                             self.data[gid] = deep_merge(copy.deepcopy(DEFAULTS), cfg)
                         log.warning("バックアップ(%s)から設定を復旧しました", os.path.basename(bak))
                     except Exception:
-                        log.exception("バックアップからの復旧にも失敗しました。空の設定で起動します。")
+                        raise RuntimeError("guilds.json とバックアップを確認してください") from None
                 else:
-                    log.warning("空の設定で起動します。")
+                    raise RuntimeError("guilds.json の読み込み失敗") from None
 
     def get(self, guild_id: int) -> dict:
         key = str(guild_id)
@@ -282,6 +429,8 @@ class Store:
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
             # 直前の正常な内容をバックアップとして残す(ディスク故障・中断などで新ファイルが壊れたときの復旧用)
             try:
                 if os.path.exists(self.path) and os.path.getsize(self.path) > 0:
@@ -289,17 +438,10 @@ class Store:
             except OSError:
                 log.warning("設定のバックアップ(guilds.json.bak)を作成できませんでした")
             os.replace(tmp, self.path)
+            _sync_parent(self.path)
 
-    async def flush_async(self) -> None:
-        if not self._dirty:
-            return
-        self._dirty = False
-        try:
-            payload = await json_dump_chunked(self.data)
-            await asyncio.get_running_loop().run_in_executor(None, self._write, payload)
-        except Exception:
-            self._dirty = True
-            log.exception("設定の保存に失敗しました")
+    async def flush_async(self):
+        return await _flush_store(self)
 
     def flush(self) -> None:
         """今すぐ同期で保存する(終了時・ループ外用)"""
@@ -388,6 +530,8 @@ class AzqBot(commands.Bot):
         else:
             await self.tree.sync()
             log.info("スラッシュコマンドをグローバル同期しました")
+        if eco._dirty:
+            eco.save()
         await start_web()
         kaso_watch.start()
         cleanup_trackers.start()
@@ -405,17 +549,24 @@ class AzqBot(commands.Bot):
         t = getattr(self, "_tls_task", None)
         if t:
             t.cancel()
-        await store.flush_async()
-        await act_flush_async()
-        await srvadm_flush()
-        await levels.flush_async()
-        await eco.flush_async()
-        await reminders.flush_async()
-        if self.session:
-            await self.session.close()
         if self.web_runner:
             await self.web_runner.cleanup()
+        for player in list(music_players.values()):
+            await music_end(player)
+        for job in list(_media_jobs):
+            job.cancel()
+        await asyncio.gather(*list(_media_jobs), return_exceptions=True)
+        for loop in list(globals().values()):
+            if isinstance(loop, tasks.Loop) and loop.is_running():
+                loop.cancel()
+        if self.session:
+            await self.session.close()
         await super().close()
+        await act_flush_async()
+        await reminders.flush_async()
+        for st in (store, lg, levels, eco):
+            if not await st.flush_async():
+                log.error("終了時に保存失敗 %s", type(st).__name__)
 
 
 bot = AzqBot()
@@ -482,6 +633,7 @@ async def start_web():
     app.router.add_get("/eco", eco_page)
     app.router.add_get("/api/eco/{gid}", eco_api_get)
     app.router.add_post("/api/eco/{gid}", eco_api_post)
+    app.router.add_post("/api/eco/{gid}/session", eco_exchange)
     if DASH_BASE:
         add_dashboard_routes(app)
     else:
@@ -522,62 +674,70 @@ async def start_web():
              "有効(OAuth)" if OAUTH_READY else "無効(DISCORD_CLIENT_SECRET が未設定)" if DASH_BASE else "無効")
 
 
-# ═════════════ 経済専用画面(/eco) — OAuth設定不要。/economyweb がトークン付きリンクを発行(12時間有効) ═════════════
-# 株の取引画面風の専用ページ(economyweb.html)。トークンがあれば本人として売買・ギャンブルができ、無くても市場の閲覧は可能。
+# Personal access never appears in a query string or in stored application state.
+_eco_links = OrderedDict()
+_eco_sessions = OrderedDict()
 
-_eco_web_secret: Optional[bytes] = None
+def _trim_expired(cache):
+    now = time.monotonic()
+    while cache and next(iter(cache.values()))[0] <= now:
+        cache.popitem(last=False)
 
+def _eco_url(gid, uid):
+    if not DASH_BASE.startswith("https://"):
+        return None
+    _trim_expired(_eco_links)
+    if len(_eco_links) >= 10000:
+        return None
+    code = secrets.token_urlsafe(32)
+    _eco_links[code] = (time.monotonic()+300, gid, uid)
+    return f"{DASH_BASE}/eco?g={gid}#join={code}"
 
-def _eco_web_key() -> bytes:
-    global _eco_web_secret
-    if _eco_web_secret is None:
-        path = os.path.join(DATA_DIR, "eco_web_secret.key")
-        try:
-            with open(path, "rb") as f:
-                _eco_web_secret = f.read().strip()
-        except OSError:
-            pass
-        if not _eco_web_secret:
-            _eco_web_secret = secrets.token_hex(32).encode()
-            try:
-                os.makedirs(DATA_DIR, exist_ok=True)
-                with open(path, "wb") as f:
-                    f.write(_eco_web_secret)
-            except OSError:
-                log.exception("eco_web_secret.key を保存できませんでした(再起動のたびにリンクが無効になります)")
-    return _eco_web_secret
+def _same_origin(request):
+    if (not DASH_BASE.startswith("https://") or request.headers.get("Origin") != str(URL(DASH_BASE).origin())
+            or request.headers.get("X-Requested-With") != "azq-eco" or request.content_type != "application/json"):
+        raise web.HTTPForbidden()
 
-
-def _eco_web_sign(payload: str) -> str:
-    return hmac.new(_eco_web_key(), payload.encode(), "sha256").hexdigest()[:32]
-
-
-def _eco_web_token(gid: int, uid: int, hours: int = 12) -> str:
-    exp = int(time.time()) + hours * 3600
-    payload = f"{gid}:{uid}:{exp}"
-    return f"{payload}.{_eco_web_sign(payload)}"
-
-
-def _eco_web_check(gid: int, token: str) -> Optional[int]:
-    """トークンを検証して、有効ならユーザーIDを返す(無効・期限切れは None)"""
+async def eco_exchange(request):
+    _same_origin(request)
+    if not _admit("exchange", _ip_key(client_ip(request)), 60):
+        raise web.HTTPTooManyRequests()
     try:
-        payload, sig = str(token).rsplit(".", 1)
-        g, u, exp = payload.split(":")
-        if int(g) != int(gid) or int(exp) < time.time():
-            return None
-        if not hmac.compare_digest(_eco_web_sign(payload), sig):
-            return None
-        return int(u)
-    except (ValueError, TypeError):
-        return None
+        data = await request.json()
+    except (ValueError,UnicodeError):
+        raise web.HTTPBadRequest() from None
+    if not isinstance(data, dict) or not isinstance(data.get("code"), str):
+        raise web.HTTPBadRequest()
+    _trim_expired(_eco_sessions)
+    entry = _eco_links.get(data["code"])
+    if not entry or entry[0] <= time.monotonic() or str(entry[1]) != request.match_info["gid"]:
+        raise web.HTTPUnauthorized()
+    _, gid, uid = entry
+    g = bot.get_guild(gid)
+    if not g or not g.get_member(uid) or len(_eco_sessions) >= 10000:
+        raise web.HTTPForbidden()
+    del _eco_links[data["code"]]
+    sid = secrets.token_urlsafe(32)
+    key = f"__Host-azqeco-{gid}"
+    _eco_sessions.pop(request.cookies.get(key, ""), None)
+    _eco_sessions[sid] = (time.monotonic()+1800, gid, uid)
+    resp = web.json_response({"ok":True}, headers={"Cache-Control":"no-store"})
+    resp.set_cookie(key, sid, path="/", httponly=True, secure=True, samesite="Strict", max_age=1800)
+    return resp
 
+def _eco_principal(request, g):
+    _trim_expired(_eco_sessions)
+    sid = request.cookies.get(f"__Host-azqeco-{g.id}", "")
+    session = _eco_sessions.get(sid)
+    if not session or session[1] != g.id or not g.get_member(session[2]):
+        raise web.HTTPUnauthorized()
+    return session[2]
 
-def _eco_url(gid: int, uid: int) -> Optional[str]:
-    if not DASH_BASE:
-        return None
-    return f"{DASH_BASE}/eco?g={gid}&t={_eco_web_token(gid, uid)}"
-
-
+def _web_budget(gid, uid, action):
+    if not _admit("eco-user", (gid,uid), 100) or not _admit("eco-guild",gid,1800):
+        raise web.HTTPTooManyRequests()
+    if action.startswith("eco_mk_") and not _admit("market", (gid,uid), 1, max(CMD_COOLDOWN,0.3)):
+        raise web.HTTPTooManyRequests(text="少し待ってください")
 def _eco_ctx(request) -> str:
     """経済Web用ログの共通情報(トークン本体は秘匿のため出さない)"""
     ua = (request.headers.get("User-Agent") or "-")[:80]
@@ -630,10 +790,10 @@ async def eco_api_get(request):
     if not eco.cfg(gid).get("eco_enabled", True):
         log.info("経済Web GET: 経済機能オフ guild=%s(%s)", g.name, gid)
         raise web.HTTPForbidden(text="このサーバーでは経済機能がオフになっています。")
-    tok = request.query.get("t", "")
-    uid = _eco_web_check(gid, tok)
-    if tok and not uid:
-        log.warning("経済Web GET: トークン無効/期限切れ guild=%s(%s) %s", g.name, gid, _eco_ctx(request))
+    if not _admit("eco-read-ip", _ip_key(client_ip(request)), 180):
+        raise web.HTTPTooManyRequests()
+    uid = _eco_principal(request, g)
+    _web_budget(gid,uid,"read")
     try:
         snap = _eco_page_snapshot(g, uid)
     except Exception:
@@ -658,10 +818,10 @@ async def eco_api_post(request):
     if not eco.cfg(gid).get("eco_enabled", True):
         log.info("経済Web POST: 経済機能オフ guild=%s(%s)", g.name, gid)
         raise web.HTTPForbidden(text="このサーバーでは経済機能がオフになっています。")
-    uid = _eco_web_check(gid, request.query.get("t", ""))
-    if not uid:
-        log.warning("経済Web POST: 認証失敗(トークン無効/期限切れ) guild=%s(%s) %s", g.name, gid, _eco_ctx(request))
-        raise web.HTTPUnauthorized(text="リンクの有効期限が切れました。Discordで /economyweb をもう一度実行してください。")
+    _same_origin(request)
+    if not _admit("eco-write-ip", _ip_key(client_ip(request)), 300):
+        raise web.HTTPTooManyRequests()
+    uid = _eco_principal(request, g)
     m = g.get_member(uid)
     if not m:
         log.warning("経済Web POST: 非メンバー guild=%s(%s) uid=%s", g.name, gid, uid)
@@ -673,18 +833,20 @@ async def eco_api_post(request):
             raise web.HTTPBadRequest(text="入力が正しくありません")
         fn = ECO_WEB_HANDLERS.get(str(d.get("action")))
         if not fn:
-            log.warning("Web経済操作: 不明なaction=%s guild=%s user=%s", d.get("action"), g.id, m.id)
             raise web.HTTPBadRequest(text="不明な操作です")
-        log.info("Web経済操作: guild=%s(%s) user=%s(%s) action=%s", g.name, g.id, m, m.id, d.get("action"))
+        if not g.get_member(uid):
+            raise web.HTTPForbidden()
+        _web_budget(g.id, uid, str(d["action"]))
         res = await fn(g, m, d)
         msg, data = res if isinstance(res, tuple) else (res, None)
-        log.info("経済Web操作 成功: guild=%s user=%s(%s) action=%s %.1fms 結果=%s", g.id, m, m.id, d.get("action"),
-                 (time.perf_counter() - t0) * 1000, str(msg)[:120].replace("\n", " "))
+        log.info("経済操作 guild=%s user=%s action=%s", g.id, uid, d["action"])
+    except web.HTTPException:
+        raise
     except SettingsError as e:
-        log.info("経済Web操作 拒否: guild=%s user=%s action=%s 理由=%s", g.id, m.id, d.get("action") if isinstance(d, dict) else None, str(e)[:160])
+        log.info("経済操作拒否 guild=%s user=%s kind=%s",g.id,m.id,type(e).__name__)
         raise web.HTTPBadRequest(text=str(e))
     except SrvAdmError as e:
-        log.info("経済Web操作 拒否: guild=%s user=%s action=%s 理由=%s", g.id, m.id, d.get("action") if isinstance(d, dict) else None, str(e)[:160])
+        log.info("経済操作拒否 guild=%s user=%s kind=%s",g.id,m.id,type(e).__name__)
         raise web.HTTPBadRequest(text=str(e))
     except (ValueError, TypeError, KeyError, AttributeError):
         log.exception("経済専用画面の操作でエラー: guild=%s user=%s action=%s payload_keys=%s", g.id, m.id,
@@ -746,7 +908,7 @@ class AzqCheckError(app_commands.CheckFailure):
 # ・重めのコマンド(/rank /ranking /kaso /ping など): 同じサーバーで同時に1つだけ実行
 
 CMD_COOLDOWN = max(0.0, float(os.getenv("CMD_COOLDOWN") or 3))
-_cmd_cd: dict = {}          # {(ユーザーID, コマンド名): 再実行できる時刻(monotonic)}
+_cmd_cd: dict = {}          # {(ギルドID, ユーザーID, コマンド名): 再実行できる時刻(monotonic)}
 _inflight: dict = {}        # {(サーバーID, コマンド名): 実行中フラグ}
 
 
@@ -777,7 +939,10 @@ def _spam_guard_check(interaction: discord.Interaction) -> None:
         return
     root = getattr(cmd, "root_parent", None) or cmd
     name = getattr(root, "name", str(root))
-    key = (interaction.user.id, name)
+    key = (interaction.guild_id or 0, interaction.user.id, name)
+    if name == "market" and getattr(cmd, "name", "") in ("bid","buy","auction","sell","cancel"):
+        if not _admit("market", (interaction.guild_id, interaction.user.id), 1, max(CMD_COOLDOWN,0.3)):
+            raise AzqCheckError("少し待ってから再度操作してください。")
     now = time.monotonic()
     nxt = _cmd_cd.get(key, 0)
     if nxt > now:
@@ -785,16 +950,9 @@ def _spam_guard_check(interaction: discord.Interaction) -> None:
         raise AzqCheckError(f"⏳ 連投を防ぐため、あと **{wait}秒** 待ってから実行してください。(`/{name}`)")
     _cmd_cd[key] = now + CMD_COOLDOWN
 
-def _cmd_ctx(interaction: discord.Interaction) -> str:
-    """ログ用: サーバー・チャンネル・ユーザー・コマンド・引数をまとめた文字列"""
-    g, ch, u = interaction.guild, interaction.channel, interaction.user
-    cmd = interaction.command.qualified_name if interaction.command else "-"
-    try:
-        args = {k: str(v)[:80] for k, v in dict(interaction.namespace).items()}
-    except Exception:
-        args = {}
-    return (f"guild={g.name if g else 'DM'}({g.id if g else '-'}) ch={getattr(ch, 'id', '-')} "
-            f"user={u}({u.id}) cmd=/{cmd} args={args}")
+def _cmd_ctx(interaction):
+    command = getattr(interaction.command, "qualified_name", "-")
+    return f"guild={interaction.guild_id} user={interaction.user.id} cmd=/{command} ref={interaction.id}"
 
 
 @bot.event
@@ -804,7 +962,7 @@ async def on_app_command_completion(interaction: discord.Interaction, command):
 
 @bot.tree.error
 async def on_app_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    log.warning("コマンド失敗: %s | %s: %s", _cmd_ctx(interaction), type(error).__name__, error)
+    log.warning("command failed %s kind=%s", _cmd_ctx(interaction), type(error).__name__)
     if isinstance(error, RankError):
         msg = str(error)
     elif isinstance(error, AzqCheckError):
@@ -822,7 +980,6 @@ async def on_app_error(interaction: discord.Interaction, error: app_commands.App
     elif isinstance(error, app_commands.CheckFailure):
         msg = "❌ このコマンドは実行できません。"
     else:
-        log.exception("コマンドエラー", exc_info=error)
         msg = "⚠️ エラーが発生しました。しばらくしてからもう一度お試しください。"
     if interaction.response.is_done():
         await interaction.followup.send(msg, ephemeral=True)
@@ -907,18 +1064,21 @@ _slow_note: dict = {}
 async def isolate_member(member: discord.Member, am: dict) -> bool:
     """隔離ロールを一定時間付ける(期限は temp_role_watch が自動で外す)。付けられたらTrue"""
     role = member.guild.get_role(am.get("isolate_role") or 0)
-    if not role or lg is None:
+    if lg is None or not _safe_auto(member.guild,role):
         return False
-    try:
-        await member.add_roles(role, reason="[AZQ BOT AutoMod] 連投による隔離")
-    except discord.HTTPException:
-        log.warning("隔離ロールを付与できません(BOTのロール位置/権限を確認) guild=%s", member.guild.id)
-        return False
-    c = lg.get(member.guild.id)
-    c["temp_roles"] = [t for t in c["temp_roles"] if not (t["u"] == member.id and t["r"] == role.id)]
-    c["temp_roles"].append({"u": member.id, "r": role.id, "exp": time.time() + am["isolate_minutes"] * 60, "by": member.guild.me.id})
-    cap(c["temp_roles"], 5000)
-    lg.save()
+    async with _lock_for("role",member.guild.id,member.id,role.id):
+        existing = lg.get(member.guild.id)["temp_roles"]
+        if len(existing)>=5000 and not any(t["r"]==role.id and t["u"]==member.id for t in existing):
+            return False
+        try:
+            await member.add_roles(role, reason="[AZQ BOT AutoMod] 連投による隔離")
+        except discord.HTTPException:
+            log.warning("隔離ロールを付与できません(BOTのロール位置/権限を確認) guild=%s", member.guild.id)
+            return False
+        c = lg.get(member.guild.id)
+        c["temp_roles"] = [t for t in c["temp_roles"] if not (t["u"] == member.id and t["r"] == role.id)]
+        c["temp_roles"].append({"u": member.id, "r": role.id, "exp": time.time() + am["isolate_minutes"] * 60, "by": member.guild.me.id})
+        lg.save()
     return True
 
 
@@ -989,11 +1149,6 @@ async def punish(message: discord.Message, reason: str, heavy: bool = False, ext
 
 @bot.event
 async def on_message(message: discord.Message):
-    if message.guild and not message.author.bot and message.content.strip().lower() == ";voicetest":
-        vs = getattr(message.author, "voice", None)
-        if not vs or not vs.channel:
-            return await message.channel.send("先にボイスチャンネルに参加してください。")
-        return await _voicetest_run(message.guild, vs, message.channel.send)
     if message.guild and not message.author.bot and isinstance(message.channel, discord.TextChannel):
         record_activity(message.guild.id, message.channel.id, message.author.id, message.created_at.timestamp())
     if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
@@ -1065,7 +1220,7 @@ async def on_message(message: discord.Message):
 async def apply_autorole(member: discord.Member) -> None:
     cfg = store.get(member.guild.id)
     role = member.guild.get_role(cfg["autorole"]) if cfg["autorole"] else None
-    if role:
+    if _safe_auto(member.guild, role):
         try:
             await member.add_roles(role, reason="AZQ BOT 自動ロール")
         except discord.HTTPException:
@@ -1186,16 +1341,19 @@ async def send_leave(member, test: bool = False) -> tuple:
 
 
 @bot.event
+@_member_guard
 async def on_member_join(member: discord.Member):
     log.info("メンバー参加: %s(%s) guild=%s(%s) アカウント作成=%s bot=%s", member, member.id, member.guild.name, member.guild.id, member.created_at.strftime("%Y-%m-%d"), member.bot)
     guild = member.guild
     cfg = store.get(guild.id)
 
+    _invalidate((guild.id,member.id))
+    cfg["verify"]["suspects"].pop(str(member.id),None)
     gated = verify_active(cfg) and not member.bot
     if gated:
         v = cfg["verify"]
         ur = guild.get_role(v["unverified_role"]) if v["unverified_role"] else None
-        if ur:
+        if _safe_auto(guild, ur):
             try:
                 await member.add_roles(ur, reason="AZQ BOT 未認証ロール")
             except discord.HTTPException:
@@ -1244,9 +1402,14 @@ async def on_member_join(member: discord.Member):
 
 
 @bot.event
+@_member_guard
 async def on_member_remove(member: discord.Member):
     log.info("メンバー退出: %s(%s) guild=%s(%s)", member, member.id, member.guild.name, member.guild.id)
     v = store.get(member.guild.id)["verify"]
+    _invalidate((member.guild.id,member.id))
+    verify_last.pop((member.guild.id,member.id),None)
+    if v["suspects"].pop(str(member.id),None) is not None:
+        store.save()
     if v["pending"].pop(str(member.id), None) is not None:
         store.save()
     for cid, info in list(store.get(member.guild.id)["ticket"]["open"].items()):
@@ -1479,7 +1642,11 @@ async def run_for_guilds(label: str, fn) -> None:
     guilds = [g for g in list(bot.guilds) if not g.unavailable]
     if not guilds:
         return
-    await asyncio.gather(*(guard_guild(label, g, fn, g) for g in guilds))
+    remaining = iter(guilds)
+    async def worker():
+        for guild in remaining:
+            await guard_guild(label, guild, fn, guild)
+    await asyncio.gather(*(worker() for _ in range(min(len(guilds), LOOP_CONCURRENCY))))
 
 
 @tasks.loop(minutes=10)
@@ -1491,8 +1658,15 @@ async def cleanup_trackers():
                 tracker.pop(k, None)
         for k in [k for k, dq in strikes.items() if not dq or now - dq[-1] > 300]:
             strikes.pop(k, None)
-        for k in [k for k, (_, exp) in verify_challenges.items() if exp < now]:
+        for k in [k for k, (_, exp, *_rest) in verify_challenges.items() if exp < now]:
             verify_challenges.pop(k, None)
+        with _db:
+            _db.execute("DELETE FROM attempts WHERE until<=? AND start<=?",(now,now-900))
+        for token, rec in list(web_nonces.items()):
+            if rec["exp"] <= now:
+                web_nonces.pop(token,None)
+        _trim_expired(_eco_sessions)
+        _trim_expired(_eco_links)
         for k in [k for k, rec in verify_fails.items() if now - rec[1] > 900]:
             verify_fails.pop(k, None)
         for k in [k for k, until in verify_lock.items() if until < now]:
@@ -1848,8 +2022,19 @@ HEAVY_POOL = ThreadPoolExecutor(max_workers=HEAVY_WORKERS, thread_name_prefix="h
 CAPTCHA_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="captcha")
 
 
+_heavy_counts = defaultdict(int)
 async def run_heavy(fn, *args, pool=None):
-    return await asyncio.get_running_loop().run_in_executor(pool or HEAVY_POOL, fn, *args)
+    executor = pool or HEAVY_POOL
+    if _heavy_counts[executor] >= (12 if executor is CAPTCHA_POOL else 32):
+        raise RuntimeError("処理が混み合っています。")
+    result = asyncio.get_running_loop().run_in_executor(executor,fn,*args)
+    _heavy_counts[executor] += 1
+    def release(future):
+        _heavy_counts[executor] -= 1
+        if not future.cancelled():
+            future.exception()
+    result.add_done_callback(release)
+    return await asyncio.shield(result)
 
 MG_CX = 855
 MG_AREA_W = 590
@@ -2258,17 +2443,37 @@ async def meigen_ctx(interaction: discord.Interaction, message: discord.Message)
     await interaction.followup.send(file=file)
 
 
-async def is_public_host(host: str) -> bool:
-    try:
-        infos = await asyncio.get_running_loop().getaddrinfo(host, None)
-    except OSError:
-        return False
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-            return False
-    return True
+from yarl import URL
 
+def _public_address(host):
+    addr = ipaddress.ip_address(host)
+    if addr.version == 6 and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    if not addr.is_global or addr.is_multicast or addr.is_reserved or addr.is_loopback or addr.is_link_local:
+        raise ValueError("public address required")
+
+class _PublicResolver(aiohttp.resolver.ThreadedResolver):
+    async def resolve(self, host, port=0, family=0):
+        rows = await super().resolve(host, port, family)
+        for row in rows:
+            _public_address(row["host"])
+        return rows
+
+def _ping_url(text):
+    if not text.isprintable() or len(text)>512 or "\\" in text:
+        raise ValueError
+    u = URL(text if "://" in text else "https://" + text)
+    if (u.scheme not in ("http","https") or u.port not in (80,443)
+            or not u.raw_host or u.user is not None or u.password is not None or "%" in u.raw_host):
+        raise ValueError
+    try:
+        ipaddress.ip_address(u.raw_host)
+    except ValueError:
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", u.raw_host) or "." not in u.raw_host:
+            raise ValueError
+    else:
+        _public_address(u.raw_host)
+    return u
 
 @bot.tree.command(name="ping", description="BOTの応答速度、またはWebサイトのpingを測定します")
 @app_commands.describe(target="Webサイトのドメイン/URL(省略するとBOTの速度)")
@@ -2292,23 +2497,23 @@ async def ping(interaction: discord.Interaction, target: Optional[str] = None):
         return
 
     await interaction.response.defer()
-    url = target if re.match(r"^https?://", target, re.I) else f"https://{target}"
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.port not in (None, 80, 443):
-        return await interaction.followup.send("❌ 有効なURL/ドメインを指定してください。")
-    if not await is_public_host(parsed.hostname):
-        return await interaction.followup.send("❌ 名前解決できない、または内部アドレスのため測定できません。")
     start = time.perf_counter()
     try:
-        async with bot.session.get(url, timeout=aiohttp.ClientTimeout(total=8), allow_redirects=False) as resp:
+        url = _ping_url(target)
+        async with asyncio.timeout(8), aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False),
+            cookie_jar=aiohttp.DummyCookieJar(), trust_env=False,
+        ) as isolated, isolated.get(url, allow_redirects=False) as resp:
             ms = (time.perf_counter() - start) * 1000
-            e = make_embed(f"🌐 ping: {parsed.hostname}", color=GREEN if resp.status < 400 else YELLOW)
+            e = make_embed(f"🌐 ping: {url.host}", color=GREEN if resp.status < 400 else YELLOW)
             e.add_field(name="ステータス", value=f"{resp.status} {resp.reason}")
             e.add_field(name="応答時間", value=f"{ms:.0f} ms")
+    except (ValueError, UnicodeError):
+        e = make_embed("ping", "公開WebサイトのURLを指定してください。", RED)
     except asyncio.TimeoutError:
-        e = make_embed(f"🌐 ping: {parsed.hostname}", "⏱️ 8秒以内に応答がありませんでした。", RED)
+        e = make_embed(f"🌐 ping: {url.host}", "⏱️ 8秒以内に応答がありませんでした。", RED)
     except aiohttp.ClientError as err:
-        e = make_embed(f"🌐 ping: {parsed.hostname}", f"❌ 接続エラー: {type(err).__name__}", RED)
+        e = make_embed(f"🌐 ping: {url.host}", f"❌ 接続エラー: {type(err).__name__}", RED)
     await interaction.followup.send(embed=e)
 
 
@@ -2782,6 +2987,7 @@ class SrvAdmStore:
         self._dirty = False
         self._task: Optional[asyncio.Task] = None
         self._lock = threading.Lock()
+        self._flush_gate = asyncio.Lock()
         if os.path.exists(self.path):
             try:
                 with open(self.path, encoding="utf-8") as f:
@@ -2789,12 +2995,7 @@ class SrvAdmStore:
                 for gid, cfg in raw.items():
                     self.data[gid] = _merge(copy.deepcopy(LG_DEFAULTS), cfg)
             except Exception:
-                log.exception("server_admin.json を読み込めませんでした。壊れたファイルを server_admin.json.broken に退避して空で起動します。")
-                try:
-                    os.replace(self.path, self.path + ".broken")
-                except OSError:
-                    pass
-                self.data = {}
+                raise RuntimeError("server_admin.json の読み込み失敗。原本は変更していません。") from None
 
     def get(self, gid: int) -> dict:
         k = str(gid)
@@ -2825,18 +3026,13 @@ class SrvAdmStore:
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self.path)
+            _sync_parent(self.path)
 
-    async def flush_async(self) -> None:
-        if not self._dirty:
-            return
-        self._dirty = False
-        try:
-            payload = await json_dump_chunked(self.data)
-            await asyncio.get_running_loop().run_in_executor(None, self._write, payload)
-        except Exception:
-            self._dirty = True
-            log.exception("server_admin.json の保存に失敗しました")
+    async def flush_async(self):
+        return await _flush_store(self)
 
     def flush(self) -> None:
         if not self._dirty:
@@ -2982,15 +3178,18 @@ async def core_role_grant(g: discord.Guild, actor, member: discord.Member, name:
         raise SrvAdmError("自分自身には付与できません。")
     if err := role_grant_error(g, actor, role):
         raise SrvAdmError(err)
-    try:
-        await member.add_roles(role, reason=f"AZQ BOT ロール付与 by {actor}")
-    except discord.HTTPException:
-        raise SrvAdmError("付与に失敗しました。BOTの権限を確認してください。")
-    c["temp_roles"] = [t for t in c["temp_roles"] if not (t["u"] == member.id and t["r"] == role.id)]
-    if days:
-        c["temp_roles"].append({"u": member.id, "r": role.id, "exp": time.time() + days * 86400, "by": actor.id})
-        cap(c["temp_roles"], 5000)
-    lg.save()
+    async with _lock_for("role",g.id,member.id,role.id):
+        existing = lg.get(g.id)["temp_roles"]
+        if len(existing)>=5000 and not any(t["r"]==role.id and t["u"]==member.id for t in existing):
+            raise SrvAdmError("期限管理の上限です。")
+        try:
+            await member.add_roles(role, reason=f"AZQ BOT ロール付与 by {actor}")
+        except discord.HTTPException:
+            raise SrvAdmError("付与に失敗しました。BOTの権限を確認してください。")
+        c["temp_roles"] = [t for t in c["temp_roles"] if not (t["u"] == member.id and t["r"] == role.id)]
+        if days:
+            c["temp_roles"].append({"u": member.id, "r": role.id, "exp": time.time() + days * 86400, "by": actor.id})
+        lg.save()
     await send_log(g, make_embed("🏷️ ロール付与", f"{member} (`{member.id}`) ← {role.name}\n実行者: {actor}"
                                  + (f"\n期限: {days}日後" if days else ""), GREEN))
     return f"✅ {member.display_name} に {role.name} を付与しました。" + (f"({days}日後に自動で外れます)" if days else "")
@@ -3003,13 +3202,14 @@ async def core_role_revoke(g: discord.Guild, actor, member: discord.Member, name
         raise SrvAdmError("その登録名のロールがありません。")
     if err := role_grant_error(g, actor, role):
         raise SrvAdmError(err)
-    try:
-        if role in member.roles:
-            await member.remove_roles(role, reason=f"AZQ BOT ロール剥奪 by {actor}")
-    except discord.HTTPException:
-        raise SrvAdmError("剥奪に失敗しました。BOTの権限を確認してください。")
-    c["temp_roles"] = [t for t in c["temp_roles"] if not (t["u"] == member.id and t["r"] == role.id)]
-    lg.save()
+    async with _lock_for("role",g.id,member.id,role.id):
+        try:
+            if role in member.roles:
+                await member.remove_roles(role, reason=f"AZQ BOT ロール剥奪 by {actor}")
+        except discord.HTTPException:
+            raise SrvAdmError("剥奪に失敗しました。BOTの権限を確認してください。")
+        c["temp_roles"] = [t for t in c["temp_roles"] if not (t["u"] == member.id and t["r"] == role.id)]
+        lg.save()
     await send_log(g, make_embed("🏷️ ロール剥奪", f"{member} (`{member.id}`) ← {role.name}\n実行者: {actor}", YELLOW))
     return f"✅ {member.display_name} から {role.name} を外しました。"
 
@@ -4507,24 +4707,33 @@ async def on_raw_delete(payload: discord.RawMessageDeleteEvent) -> None:
 async def temp_role_watch():
     now = time.time()
     async def one(g: discord.Guild):
+        await _reconcile_jobs(g)
         c = lg.data.get(str(g.id))
-        if not c or not c["temp_roles"]:
+        if not c:
             return
-        keep, changed = [], False
-        for t in c["temp_roles"]:
-            if t["exp"] > now:
-                keep.append(t)
+        for t in list(c["temp_roles"]):
+            if t["exp"]>time.time():
                 continue
-            changed = True
-            m, role = g.get_member(t["u"]), g.get_role(t["r"])
-            if m and role and role in m.roles:
+            async with _lock_for("role",g.id,t["u"],t["r"]):
+                if not any(row is t for row in c["temp_roles"]) or t["exp"]>time.time():
+                    continue
+                if eco.data.get(str(g.id),{}).get("users",{}).get(str(t["u"]),{}).get("_role_job"):
+                    continue
                 try:
-                    await m.remove_roles(role, reason="AZQ BOT 期限切れ")
+                    member = await g.fetch_member(t["u"])
+                    role = g.get_role(t["r"])
+                    if not role:
+                        if any(r.id==t["r"] for r in await g.fetch_roles()):
+                            continue
+                    elif role in member.roles:
+                        await member.remove_roles(role,reason="AZQ BOT 期限切れ")
+                except discord.NotFound:
+                    pass
                 except discord.HTTPException:
-                    log.warning("期限切れロールの剥奪に失敗 guild=%s", g.id)
-        if changed:
-            c["temp_roles"] = keep
-            lg.save()
+                    log.warning("期限付きロール削除を再試行 guild=%s",g.id)
+                    continue
+                c["temp_roles"] = [r for r in c["temp_roles"] if r is not t]
+                lg.save()
     await run_for_guilds("temp_role_watch", one)
     for k in [k for k, (t, _) in _auto_last.items() if now - t > 3600]:
         _auto_last.pop(k, None)
@@ -4751,6 +4960,8 @@ async def _role_change(interaction: discord.Interaction, member: discord.Member,
         return await interaction.response.send_message("❌ BOTがそのロールを操作できません(ロール順位を確認してください)。", ephemeral=True)
     if interaction.user.id != g.owner_id and role >= interaction.user.top_role:
         return await interaction.response.send_message("❌ あなたと同位以上のロールは操作できません。", ephemeral=True)
+    if (role.guild.id != g.id or member.guild.id != g.id or role_grant_error(g,interaction.user,role)):
+        return await _eph(interaction,"操作できないロールです。")
     if add:
         await member.add_roles(role, reason=f"{interaction.user}")
     else:
@@ -4809,7 +5020,7 @@ async def serverinfo(interaction: discord.Interaction):
 
 @bot.tree.command(name="bot_users", description="BOT全体の利用ユーザー数を集計します（指定ユーザー専用）")
 async def bot_users(interaction: discord.Interaction):
-    if interaction.user.id != 1453953586626166899:
+    if str(interaction.user.id) != os.getenv("AZQ_OPERATOR_ID",""):
         await interaction.response.send_message(
             "❌ このコマンドを利用できるのは指定されたユーザーのみです。",
             ephemeral=True,
@@ -5012,6 +5223,92 @@ DANGEROUS_PERMS = (
 MODE_CHOICES = [app_commands.Choice(name=n, value=k) for k, n in VERIFY_MODES.items()]
 VIOLATION_CHOICES = [app_commands.Choice(name=n, value=k) for k, n in VIOLATION_MODES.items()]
 
+def _safe_auto(g, r, actor=None):
+    return bool(r and g.me and r.guild.id == g.id and bot_can_grant(g, r)
+                and not dangerous(r) and r.id not in lg.get(g.id)["ranks"].values()
+                and (actor is None or (actor.guild.id == g.id and actor.guild_permissions.administrator
+                     and (actor.id == g.owner_id or r < actor.top_role))))
+
+def _proof_context(member):
+    g = member.guild
+    v = store.get(g.id)["verify"]
+    return (member.joined_at, verify_effective(g.id), v["role"], v["unverified_role"],
+            v["enabled"], v["bot_check"], v["block_alt_ip"], v["block_vpn"],
+            v.get("revision", 0), v["pending"].get(str(member.id)))
+
+def _can_finish(member, context):
+    v = store.get(member.guild.id)["verify"]
+    return (member.joined_at is not None and context == _proof_context(member)
+            and v["enabled"] and not suspect_reasons(member, v)
+            and verify_lock.get((member.guild.id,member.id),0) <= time.time()
+            and (discord.utils.utcnow()-member.created_at).days >= context[1][1])
+
+def _invalidate(key, reset_notice=True):
+    verify_challenges.pop(key,None)
+    verify_issued.pop(key,None)
+    if reset_notice:
+        suspect_notified.discard(key)
+    for token,rec in list(web_nonces.items()):
+        if (rec["g"],rec["u"]) == key:
+            del web_nonces[token]
+
+def _save_attempts(key):
+    count, start = verify_fails.get(key,(0,0))
+    until = verify_lock.get(key,0)
+    with _db:
+        if until or count:
+            _db.execute("INSERT OR REPLACE INTO attempts VALUES(?,?,?,?,?)", (*key,count,start,until))
+        else:
+            _db.execute("DELETE FROM attempts WHERE gid=? AND uid=?",key)
+
+def _reset_attempts(key):
+    _invalidate(key)
+    verify_lock.pop(key,None)
+    verify_fails.pop(key,None)
+    _save_attempts(key)
+
+async def _bulk_grant(g, actor, member, role):
+    async with _lock_for("member",g.id,member.id):
+        v = store.get(g.id)["verify"]
+        current = await g.fetch_member(member.id)
+        actor = g.get_member(actor.id)
+        if (not actor or not _safe_auto(g,g.get_role(role.id),actor) or not v["enabled"]
+                or role.id != v["role"] or current.bot or role in current.roles
+                or str(current.id) in v["pending"] or current.joined_at != member.joined_at
+                or verify_lock.get((g.id,member.id),0) > time.time()
+                or suspect_reasons(current,v) or any(r.id == v["unverified_role"] for r in current.roles)):
+            return False
+        await current.add_roles(role,reason="AZQ BOT 一括認証")
+        _reset_attempts((g.id,member.id))
+        return True
+
+async def _kick_current(member, reason, pending=None):
+    g = member.guild
+    v = store.get(g.id)["verify"]
+    try:
+        fresh = await g.fetch_member(member.id)
+        r = g.get_role(v["role"] or 0)
+        if (not v["enabled"] or not r or r in fresh.roles or fresh.guild_permissions.administrator
+                or fresh.id == g.owner_id or fresh.top_role >= g.me.top_role or not g.me.guild_permissions.kick_members
+                or fresh.joined_at is None or fresh.joined_at != member.joined_at):
+            return False
+        if pending is not None and (v["pending"].get(str(fresh.id)) != pending
+                or not v["kick_minutes"] or fresh.joined_at.timestamp() >= pending+1
+                or time.time()-pending < v["kick_minutes"]*60):
+            return False
+        await fresh.kick(reason="[AZQ BOT 認証] "+reason)
+    except discord.HTTPException:
+        log.warning("認証キック未完了 guild=%s",g.id)
+        return False
+    v["stats"]["kicked"] += 1
+    v["pending"].pop(str(member.id),None)
+    _invalidate((g.id,member.id))
+    flag_member(v,member.id)
+    store.save()
+    await try_dm(member, f"{g.name} の認証キック。理由: {reason}")
+    return True
+
+
 verify_challenges: dict = {}
 verify_fails: dict = {}
 verify_lock: dict = {}
@@ -5026,13 +5323,25 @@ SUSPECT_CHOICES = [app_commands.Choice(name="管理者の承認待ちにする(/
 
 
 class IPRanges:
-    """IPv4のCIDR一覧を、結合・ソートして保持する(array なので省メモリ)。判定は二分探索。"""
+    """IPv4/IPv6のCIDR一覧を、結合・ソートして保持する(IPv4は array なので省メモリ)。判定は二分探索。"""
 
     def __init__(self):
         self.starts, self.ends = array("L"), array("L")
+        self.starts6, self.ends6 = [], []       # 128bitなので array に入らない
+
+    @staticmethod
+    def _merge_spans(spans: list) -> list:
+        spans.sort()
+        merged = []
+        for a, b in spans:
+            if merged and a <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        return merged
 
     def load(self, lines) -> int:
-        spans = []
+        spans = {4: [], 6: []}
         for line in lines:
             line = line.strip()
             if not line or line.startswith("#"):
@@ -5041,28 +5350,23 @@ class IPRanges:
                 net = ipaddress.ip_network(line, strict=False)
             except ValueError:
                 continue
-            if net.version == 4:
-                spans.append((int(net.network_address), int(net.broadcast_address)))
-        spans.sort()
-        merged = []
-        for a, b in spans:
-            if merged and a <= merged[-1][1] + 1:
-                merged[-1][1] = max(merged[-1][1], b)
-            else:
-                merged.append([a, b])
-        self.starts, self.ends = array("L", (a for a, _ in merged)), array("L", (b for _, b in merged))
-        return len(merged)
+            spans[net.version].append((int(net.network_address), int(net.broadcast_address)))
+        v4, v6 = self._merge_spans(spans[4]), self._merge_spans(spans[6])
+        self.starts, self.ends = array("L", (a for a, _ in v4)), array("L", (b for _, b in v4))
+        self.starts6, self.ends6 = [a for a, _ in v6], [b for _, b in v6]
+        return len(v4) + len(v6)
 
     def contains(self, ip: str) -> bool:
         try:
             addr = ipaddress.ip_address(ip)
         except ValueError:
             return False
-        if addr.version != 4:
-            return False
+        if addr.version == 6 and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        starts, ends = (self.starts, self.ends) if addr.version == 4 else (self.starts6, self.ends6)
         n = int(addr)
-        i = bisect.bisect_right(self.starts, n) - 1
-        return i >= 0 and n <= self.ends[i]
+        i = bisect.bisect_right(starts, n) - 1
+        return i >= 0 and n <= ends[i]
 
 
 vpn_ranges = IPRanges()
@@ -5115,25 +5419,28 @@ def _ip_salt() -> bytes:
         return f.read()
 
 
-def ip_hash(ip: str) -> str:
+def ip_hash(ip: str, gid: int = 0) -> str:
     """サブ垢検出用に、IPを一方向のハッシュにして保存する(IPv6は同じ家庭を同一視するため /64 でまとめる)"""
     addr = ipaddress.ip_address(ip)
     key = str(ipaddress.ip_network(f"{ip}/64", strict=False)) if addr.version == 6 else ip
+    if gid:
+        key = f"v2|{gid}|{key}"
     return hmac.new(_ip_salt(), key.encode(), hashlib.sha256).hexdigest()[:20]
 
 
 WEB_TTL = 600
 web_nonces: dict = {}
-web_rate: dict = defaultdict(deque)
 
 
 def make_web_link(guild_id: int, user_id: int, interaction: Optional[discord.Interaction] = None) -> str:
     now = time.time()
     for k in [k for k, r in web_nonces.items() if r["exp"] < now]:
         web_nonces.pop(k, None)
+    if len(web_nonces) >= 10000:
+        raise RuntimeError("一時的に混雑しています")
     n = secrets.token_urlsafe(18)
     web_nonces[n] = {"g": guild_id, "u": user_id, "cookie": secrets.token_urlsafe(16), "exp": now + WEB_TTL,
-                     "i": interaction}
+                     "i": interaction, "context": _proof_context(interaction.user)}
     return f"{WEB_URL}/v?t={n}"
 
 
@@ -5179,15 +5486,21 @@ def client_ip(request) -> str:
     return remote
 
 
-def _rate_ok(ip: str) -> bool:
-    now, q = time.time(), web_rate[ip]
-    while q and now - q[0] > 60:
-        q.popleft()
-    if len(web_rate) > 5000:
-        for k in [k for k, d in web_rate.items() if not d]:
-            web_rate.pop(k, None)
-    q.append(now)
-    return len(q) <= 20
+def _ip_key(ip) -> str:
+    """回数制限用のキー。IPv6は1回線で大量のアドレスを使えるため /64 でまとめる"""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return str(ip)
+    if addr.version == 4:
+        return str(addr)
+    if addr.ipv4_mapped:
+        return str(addr.ipv4_mapped)
+    return str(ipaddress.IPv6Network((int(addr), 64), strict=False))
+
+
+def _rate_ok(ip):
+    return _admit("ip", _ip_key(ip), 20)
 
 
 def _esc(x) -> str:
@@ -5469,9 +5782,20 @@ async def web_verify_post(request):
                 web_nonces.pop(t, None)
                 return _web_expired()
             return web_verify_form(g, store.get(g.id)["verify"], t, why, 400)
-    rec = web_nonces.pop(t, None)
-    if not rec:
-        return _web_expired()
+    async with _lock_for("member",rec["g"],rec["u"]):
+        if web_nonces.pop(t,None) is not rec or rec["exp"] <= time.time():
+            return _web_expired()
+        async with _lock_for("ip",rec["g"],ip_hash(ip_s,rec["g"]) if _valid_ip(ip_s) else "unknown"):
+            return await _finish_web(request, form, rec, ip_s)
+
+def _valid_ip(value):
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
+
+async def _finish_web(request,form,rec,ip_s):
     guild = bot.get_guild(rec["g"])
     member = guild.get_member(rec["u"]) if guild else None
     if not guild or not member:
@@ -5480,6 +5804,8 @@ async def web_verify_post(request):
     v = cfg["verify"]
     if not verify_active(cfg):
         return web_page("<h1>認証は現在利用できません</h1>", 400)
+    if rec["exp"]<=time.time() or not _can_finish(member,rec["context"]):
+        return _web_expired()
     vrole = guild.get_role(v["role"]) if v["role"] else None
     if vrole and vrole in member.roles:
         return web_page("<h1>すでに認証済みです</h1><p>Discordに戻ってください。</p>")
@@ -5511,8 +5837,9 @@ async def web_verify_post(request):
             return web_page("<h1>認証できませんでした</h1><p>VPN・プロキシ・データセンターの回線の可能性があります。<br>VPNなどを切ってから、Discordの認証ボタンでやり直してください。"
                             + extra + "</p>", 403)
         if v["block_alt_ip"]:
-            h, uid = ip_hash(ip_s), str(member.id)
-            users = v["ip_hashes"].get(h, [])
+            h, uid = ip_hash(ip_s,guild.id), str(member.id)
+            old = ip_hash(ip_s)
+            users = list(dict.fromkeys(v["ip_hashes"].get(h,[]) + v["ip_hashes"].get(old,[])))
             others = [u for u in users if u != uid]
             log.info("Web認証(同一回線チェック): guild=%s user=%s 同じ回線の別アカウント=%d件 / 記録済みの回線=%d件",
                      guild.id, uid, len(others), len(v["ip_hashes"]))
@@ -5531,12 +5858,12 @@ async def web_verify_post(request):
                                           "🚫 認証を拒否しました。同じ回線から別のアカウントがすでに認証しています。")
                 return web_page("<h1>認証を拒否しました</h1><p>同じ回線から別のアカウントがすでに認証しているため、認証できません。<br>"
                                 "心当たりがない場合は、サーバー管理者に連絡してください。</p>", 403)
-            if uid not in users:
-                v["ip_hashes"].setdefault(h, []).append(uid)
-            _cap(v["ip_hashes"], 5000)
-            store.save()
-
-    err = await grant_verification(guild, member, "Web認証")
+    err = await grant_verification(guild, member, "Web認証", proof=rec["context"])
+    if not err and "h" in locals() and v["block_alt_ip"]:
+        v["ip_hashes"].pop(old,None)
+        v["ip_hashes"][h] = list(dict.fromkeys(users+[uid]))
+        _cap(v["ip_hashes"],5000)
+        store.save()
     if err:
         return web_page(f"<h1>認証できませんでした</h1><p>{_esc(err)}</p>", 500)
     await notify_web_verified(rec.get("i"), member)
@@ -5607,6 +5934,10 @@ def verify_effective(guild_id: int):
 
 def role_problem(interaction: discord.Interaction, role: discord.Role, check_dangerous: bool = False) -> Optional[str]:
     g = interaction.guild
+    if role.guild.id != g.id:
+        return "サーバーが一致しません。"
+    if check_dangerous and role.id in lg.get(g.id)["ranks"].values():
+        return "管理用の役職は使用できません。"
     if role.is_default():
         return "@everyone は指定できません。"
     if role.managed:
@@ -5690,40 +6021,31 @@ def register_fail(key) -> int:
     return rec[0]
 
 
-async def kick_for_verify(member: discord.Member, reason: str) -> bool:
-    if member.guild_permissions.administrator:
-        return False
-    await try_dm(member, f"**{member.guild.name}** の認証に失敗したためキックされました。\n理由: {reason}\n再参加後にもう一度お試しください。")
-    try:
-        await member.kick(reason=f"[AZQ BOT 認証] {reason}")
-    except discord.HTTPException:
-        return False
-    store.get(member.guild.id)["verify"]["stats"]["kicked"] += 1
-    store.get(member.guild.id)["verify"]["pending"].pop(str(member.id), None)
-    flag_member(store.get(member.guild.id)["verify"], member.id)
-    store.save()
-    return True
+async def kick_for_verify(member, reason):
+    return await _kick_current(member,reason)
 
 
-async def grant_verification(guild: discord.Guild, member: discord.Member, method: str) -> Optional[str]:
+async def grant_verification(guild: discord.Guild, member: discord.Member, method: str, *, proof=None, admin=None) -> Optional[str]:
     v = store.get(guild.id)["verify"]
     role = guild.get_role(v["role"]) if v["role"] else None
-    if not role:
-        return "⚠️ 認証ロールが見つかりません。管理者に連絡してください。"
     try:
-        await member.add_roles(role, reason=f"AZQ BOT 認証({method})")
-        ur = guild.get_role(v["unverified_role"]) if v["unverified_role"] else None
+        fresh = await guild.fetch_member(member.id)
+        role = guild.get_role(v["role"] or 0)
+        ur = guild.get_role(v["unverified_role"] or 0)
+        if fresh.joined_at != member.joined_at or not _safe_auto(guild,role,admin):
+            return "⚠️ 認証ロールと参加状態を管理者に確認してください。"
+        if admin is None and not _can_finish(fresh,proof):
+            return "認証条件が変わりました。パネルから再度お試しください。"
+        member = fresh
+        if role not in member.roles:
+            await member.add_roles(role, reason="AZQ BOT 認証")
         if ur and ur in member.roles:
             await member.remove_roles(ur, reason="AZQ BOT 認証完了")
     except discord.HTTPException:
         log.warning("認証ロールの付与に失敗 guild=%s member=%s", guild.id, member.id, exc_info=True)
         return "⚠️ ロールの付与に失敗しました。BOTの権限・ロール順位の確認を管理者に依頼してください。"
     key = (guild.id, member.id)
-    verify_fails.pop(key, None)
-    verify_lock.pop(key, None)
-    verify_challenges.pop(key, None)
-    verify_issued.pop(key, None)
-    suspect_notified.discard(key)
+    _reset_attempts(key)
     v["suspects"].pop(str(member.id), None)
     v["pending"].pop(str(member.id), None)
     v["stats"]["verified"] += 1
@@ -5732,8 +6054,8 @@ async def grant_verification(guild: discord.Guild, member: discord.Member, metho
     await send_log(guild, make_embed("✅ 認証完了", f"{member.mention} (`{member.id}`)\n方式: {method}", GREEN))
     return None
 
-
-async def check_answer(interaction: discord.Interaction, given: str) -> None:
+@_member_guard
+async def check_answer(interaction: discord.Interaction, given: str, proof_id: str) -> None:
     await interaction.response.defer(ephemeral=True)
     guild, member = interaction.guild, interaction.user
     if guild is None or not isinstance(member, discord.Member):
@@ -5747,6 +6069,9 @@ async def check_answer(interaction: discord.Interaction, given: str) -> None:
     key, now = (guild.id, member.id), time.time()
     if verify_lock.get(key, 0) > now:
         return await interaction.followup.send(f"🚫 制限中です。<t:{int(verify_lock[key])}:R> に再試行できます。", ephemeral=True)
+    current = verify_challenges.get(key)
+    if not current or current[2] != proof_id or not _can_finish(member,current[3]):
+        return await interaction.followup.send("新しい問題を発行してください。", ephemeral=True)
     chall = verify_challenges.pop(key, None)
     if not chall or chall[1] < now:
         return await interaction.followup.send("⌛ 問題の有効期限が切れました。パネルのボタンをもう一度押してください。", ephemeral=True)
@@ -5757,17 +6082,19 @@ async def check_answer(interaction: discord.Interaction, given: str) -> None:
     if too_fast:
         log.info("認証の回答が早すぎるため失敗扱い guild=%s member=%s (%.1f秒)", guild.id, member.id, now - issued)
     if not too_fast and secrets.compare_digest(answer.encode(), chall[0].encode()):
-        err = await grant_verification(guild, member, "計算" if chall[0].isdigit() else "CAPTCHA")
+        err = await grant_verification(guild, member, "CAPTCHA", proof=chall[3])
         return await interaction.followup.send(err or "✅ 認証が完了しました!ようこそ!", ephemeral=True)
 
     count = register_fail(key)
     left = v["max_attempts"] - count
     v["stats"]["failed"] += 1
     if left > 0:
+        _save_attempts(key)
         store.save()
         return await interaction.followup.send(f"❌ 答えが違います。(あと {left} 回)\nパネルのボタンを押すと新しい問題が出ます。", ephemeral=True)
     verify_fails.pop(key, None)
     verify_lock[key] = now + v["lockout_minutes"] * 60
+    _save_attempts(key)
     store.save()
     await send_log(guild, make_embed("🚫 認証失敗(上限到達)",
                                      f"{member.mention} (`{member.id}`)\n{v['max_attempts']}回失敗 → {v['lockout_minutes']}分ロック"
@@ -5780,13 +6107,14 @@ async def check_answer(interaction: discord.Interaction, given: str) -> None:
 
 
 class AnswerModal(discord.ui.Modal):
-    def __init__(self, label: str):
+    def __init__(self, label: str, proof_id):
         super().__init__(title="メンバー認証", timeout=CHALLENGE_TTL)
+        self.proof_id = proof_id
         self.answer = discord.ui.TextInput(label=label[:45], placeholder="答えを入力", min_length=1, max_length=12)
         self.add_item(self.answer)
 
     async def on_submit(self, interaction: discord.Interaction):
-        await check_answer(interaction, self.answer.value)
+        await check_answer(interaction, self.answer.value, self.proof_id)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         log.exception("認証モーダルでエラー", exc_info=error)
@@ -5794,14 +6122,16 @@ class AnswerModal(discord.ui.Modal):
 
 
 class CaptchaEntryView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, proof_id):
         super().__init__(timeout=CHALLENGE_TTL)
+        self.proof_id = proof_id
 
     @discord.ui.button(label="コードを入力", emoji="⌨️", style=discord.ButtonStyle.primary)
     async def enter(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(AnswerModal("画像の文字を入力"))
+        await interaction.response.send_modal(AnswerModal("画像の文字を入力", self.proof_id))
 
 
+@_member_guard
 async def verify_click(interaction: discord.Interaction) -> None:
     guild, member = interaction.guild, interaction.user
     if guild is None or not isinstance(member, discord.Member):
@@ -5819,6 +6149,9 @@ async def verify_click(interaction: discord.Interaction) -> None:
         return await _eph(interaction, "⏳ 少し待ってからもう一度押してください。")
     verify_last[key] = now
 
+    _invalidate(key, False)
+    proof_id = secrets.token_urlsafe(16)
+    proof = _proof_context(member)
     mode, min_days, raid = verify_effective(guild.id)
     age_days = (discord.utils.utcnow() - member.created_at).total_seconds() / 86400
     if age_days < min_days:
@@ -5872,13 +6205,13 @@ async def verify_click(interaction: discord.Interaction) -> None:
 
     if mode == "button":
         await interaction.response.defer(ephemeral=True)
-        err = await grant_verification(guild, member, "ボタン")
+        err = await grant_verification(guild, member, "ボタン", proof=proof)
         return await interaction.followup.send(err or "✅ 認証が完了しました!ようこそ!", ephemeral=True)
     if mode == "math":
         question, answer = gen_math()
-        verify_challenges[key] = (answer, now + CHALLENGE_TTL)
+        verify_challenges[key] = (answer, now + CHALLENGE_TTL, proof_id, proof)
         verify_issued[key] = now
-        return await interaction.response.send_modal(AnswerModal(question))
+        return await interaction.response.send_modal(AnswerModal(question, proof_id))
 
     await interaction.response.defer(ephemeral=True)
     code = "".join(secrets.choice(CAPTCHA_CHARS) for _ in range(5))
@@ -5887,11 +6220,11 @@ async def verify_click(interaction: discord.Interaction) -> None:
     except Exception:
         font_path = None
     buf = await run_heavy(render_captcha, code, font_path, pool=CAPTCHA_POOL)
-    verify_challenges[key] = (code, now + CHALLENGE_TTL)
+    verify_challenges[key] = (code, now + CHALLENGE_TTL, proof_id, proof)
     verify_issued[key] = now
     await interaction.followup.send(
         "🔐 画像の文字を入力してください。(大文字小文字は区別しません / 3分以内)" + ("\n⚠️ レイド警戒中のため画像認証です。" if raid else "") + note,
-        file=discord.File(buf, filename="captcha.png"), view=CaptchaEntryView(), ephemeral=True)
+        file=discord.File(buf, filename="captcha.png"), view=CaptchaEntryView(proof_id), ephemeral=True)
 
 
 class VerifyPanelView(discord.ui.View):
@@ -5985,24 +6318,30 @@ async def verify_watch():
         changed = False
         for uid, ts in list(v["pending"].items()):
             try:
-                member = guild.get_member(int(uid))
-                if member is None or not v["enabled"] or (role and role in member.roles):
-                    v["pending"].pop(uid, None)
-                    changed = True
-                    continue
-                if v["kick_minutes"] and now - ts >= v["kick_minutes"] * 60:
-                    v["pending"].pop(uid, None)
-                    changed = True
-                    if member.guild_permissions.administrator:
+                async with _lock_for("member",guild.id,int(uid)):
+                    if v["pending"].get(uid) != ts:
                         continue
-                    await try_dm(member, f"**{guild.name}** で {v['kick_minutes']}分以内に認証が完了しなかったためキックされました。\n再参加後、認証パネルから認証してください。")
+                    if not v["enabled"]:
+                        v["pending"].pop(uid,None)
+                        changed = True
+                        continue
+                    role = guild.get_role(v["role"] or 0)
+                    if not role:
+                        continue
                     try:
-                        await member.kick(reason=f"[AZQ BOT 認証] {v['kick_minutes']}分以内に未認証")
-                        v["stats"]["kicked"] += 1
-                        flag_member(v, member.id)
-                        await send_log(guild, make_embed("⏰ 未認証キック", f"{member} (`{member.id}`)\n{v['kick_minutes']}分以内に認証されませんでした。", YELLOW))
-                    except discord.HTTPException:
-                        log.warning("未認証キックに失敗 guild=%s member=%s", guild.id, uid)
+                        member = guild.get_member(int(uid)) or await guild.fetch_member(int(uid))
+                    except discord.NotFound:
+                        v["pending"].pop(uid,None)
+                        changed = True
+                        continue
+                    if role in member.roles:
+                        ur = guild.get_role(v["unverified_role"] or 0)
+                        if ur and ur in member.roles:
+                            await member.remove_roles(ur,reason="認証状態の修復")
+                        v["pending"].pop(uid,None)
+                        changed = True
+                    elif v["kick_minutes"] and time.time()-ts >= v["kick_minutes"]*60:
+                        await _kick_current(member,"認証期限切れ",ts)
             except Exception:
                 # 1人の処理が失敗しても、同じサーバーの他の人・他サーバーの処理は続ける
                 log.exception("認証待ちメンバーの処理に失敗 guild=%s member=%s", guild.id, uid)
@@ -6035,7 +6374,7 @@ async def verify_setup(interaction: discord.Interaction, channel: discord.TextCh
     if unverified_role:
         if unverified_role.id == role.id:
             return await interaction.response.send_message("❌ 認証ロールと未認証ロールは別のロールにしてください。", ephemeral=True)
-        if p := role_problem(interaction, unverified_role):
+        if p := role_problem(interaction, unverified_role, True):
             return await interaction.response.send_message(f"❌ 未認証ロール: {p}", ephemeral=True)
     perms = channel.permissions_for(interaction.guild.me)
     if not (perms.view_channel and perms.send_messages and perms.embed_links):
@@ -6044,6 +6383,7 @@ async def verify_setup(interaction: discord.Interaction, channel: discord.TextCh
         return await interaction.response.send_message("❌ Web認証は、まだ準備ができていません。BOTの環境変数 `WEB_URL` を設定してください。(手順は README を参照)", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
     v = store.get(interaction.guild.id)["verify"]
+    v["revision"] = v.get("revision",0)+1
     v.update(enabled=True, role=role.id, unverified_role=unverified_role.id if unverified_role else None)
     if mode:
         v["mode"] = mode.value
@@ -6113,6 +6453,7 @@ async def verify_set(interaction: discord.Interaction, mode: Optional[app_comman
             changed.append(f"`{key}` = `{val}`")
     if not changed:
         return await interaction.response.send_message("変更する項目を指定してください。", ephemeral=True)
+    v["revision"] = v.get("revision",0)+1
     store.save()
     note = "\n⚠️ VPN・同一回線の判定は、認証方式が「Web認証」のときに働きます。(`mode:Web認証`)" if (block_vpn or block_alt_ip) and v["mode"] != "web" else ""
     await interaction.response.send_message("✅ 更新しました:\n" + "\n".join(changed) + note, ephemeral=True)
@@ -6196,7 +6537,8 @@ async def verify_approve(interaction: discord.Interaction, member: discord.Membe
     if not v["role"]:
         return await interaction.response.send_message("❌ 認証が未設定です(/verify setup)。", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
-    err = await grant_verification(interaction.guild, member, f"手動承認 by {interaction.user}")
+    async with _lock_for("member", member.guild.id, member.id):
+        err = await grant_verification(interaction.guild, member, f"手動承認 by {interaction.user}", admin=interaction.user)
     await interaction.followup.send(err or f"✅ {member.mention} を認証済みにしました。", ephemeral=True,
                                     allowed_mentions=discord.AllowedMentions.none())
 
@@ -6212,18 +6554,18 @@ async def verify_revoke(interaction: discord.Interaction, member: discord.Member
     if not role:
         return await interaction.response.send_message("❌ 認証が未設定です。", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
-    try:
-        if role in member.roles:
-            await member.remove_roles(role, reason=f"認証取り消し by {interaction.user}")
-        ur = g.get_role(v["unverified_role"]) if v["unverified_role"] else None
-        if ur:
-            await member.add_roles(ur, reason="認証取り消し")
-    except discord.HTTPException:
-        return await interaction.followup.send("❌ ロールの操作に失敗しました。BOTの権限/ロール順位を確認してください。", ephemeral=True)
-    verify_fails.pop((g.id, member.id), None)
-    verify_lock.pop((g.id, member.id), None)
-    v["pending"][str(member.id)] = int(time.time())
-    store.save()
+    async with _lock_for("member",g.id,member.id):
+        try:
+            if role in member.roles:
+                await member.remove_roles(role, reason=f"認証取り消し by {interaction.user}")
+            ur = g.get_role(v["unverified_role"]) if v["unverified_role"] else None
+            if _safe_auto(g,ur):
+                await member.add_roles(ur, reason="認証取り消し")
+        except discord.HTTPException:
+            return await interaction.followup.send("❌ ロールの操作に失敗しました。BOTの権限/ロール順位を確認してください。", ephemeral=True)
+        _invalidate((g.id, member.id))
+        v["pending"][str(member.id)] = int(time.time())
+        store.save()
     await send_log(g, make_embed("↩️ 認証取り消し", f"{member} (`{member.id}`)\n実行者: {interaction.user}", YELLOW))
     await interaction.followup.send(f"↩️ {member.mention} の認証を取り消しました。", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
@@ -6246,7 +6588,9 @@ async def verify_bulk(interaction: discord.Interaction, confirm: bool):
     cap, done, failed = 1500, 0, 0
     for m in targets[:cap]:
         try:
-            await m.add_roles(role, reason=f"AZQ BOT 一括認証 by {interaction.user}")
+            if not await _bulk_grant(g, interaction.user, m, role):
+                failed += 1
+                continue
             done += 1
         except discord.HTTPException:
             failed += 1
@@ -6276,6 +6620,7 @@ async def verify_disable(interaction: discord.Interaction):
     g = interaction.guild
     v = store.get(g.id)["verify"]
     await interaction.response.defer(ephemeral=True)
+    v["revision"] = v.get("revision",0)+1
     v["enabled"] = False
     v["pending"] = {}
     await delete_panel(g)
@@ -7008,7 +7353,7 @@ async def role_panel_click(interaction: discord.Interaction, rid: int) -> None:
     if role is None:
         return await _eph(interaction, "⚠️ このロールは削除されています。管理者に連絡してください。")
     if (not me.guild_permissions.manage_roles or role >= me.top_role or role.managed
-            or role.is_default() or rp_dangerous(role)):
+            or role.is_default() or rp_dangerous(role) or not _safe_auto(guild, role)):
         return await _eph(interaction, "⚠️ このロールは付与できません。管理者にBOTの権限・ロール順位の確認を依頼してください。")
     await interaction.response.defer(ephemeral=True)
     try:
@@ -7581,7 +7926,7 @@ def _num(d: dict, key: str, lo: int, hi: int, label: str, default=None) -> int:
         n = int(d[key]) if d.get(key) not in (None, "") else default
         if n is None:
             raise ValueError
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         raise SettingsError(f"{label}は数字で入力してください")
     if not lo <= n <= hi:
         raise SettingsError(f"{label}は {lo}〜{hi} の範囲で入力してください")
@@ -7612,15 +7957,17 @@ def _role(g: discord.Guild, v, label="ロール"):
     return r
 
 
-def apply_settings(g: discord.Guild, d: dict) -> None:
+def apply_settings(g: discord.Guild, d: dict, actor) -> None:
     """ダッシュボードの基本設定をサーバーに反映する(入力は必ず検証する)。不正なら SettingsError。"""
-    c = store.get(g.id)
+    orig = store.get(g.id)
+    c = copy.deepcopy(orig)
     try:
-        role = None
-        if d.get("autorole"):
-            role = g.get_role(int(d["autorole"]))
-            if (not role or role.managed or role >= g.me.top_role or any(getattr(role.permissions, n) for n in DANGEROUS_PERMS)):
-                raise SettingsError("このロールは自動ロールに設定できません(権限が強い/BOTより上/管理ロール)")
+        rid = c["autorole"]
+        if "autorole" in d:
+            rid = int(d["autorole"] or 0) or None
+            if rid != c["autorole"] and (not actor.guild_permissions.administrator or
+                                       (rid and not _safe_auto(g, g.get_role(rid), actor))):
+                raise SettingsError("自動ロールの権限と順位を確認してください。")
         new = {
             "log": _chan(g, d.get("log_channel")), "wch": _chan(g, d.get("welcome_channel")), "kch": _chan(g, d.get("kaso_channel")),
             "wmsg": str(d.get("welcome_message", c["welcome"]["message"]))[:1500],
@@ -7661,7 +8008,7 @@ def apply_settings(g: discord.Guild, d: dict) -> None:
         c["welcome"]["style"] = d["welcome_style"]
     c["log_channel"] = new["log"].id if new["log"] else None
     c["welcome"]["channel"], c["welcome"]["message"] = (new["wch"].id if new["wch"] else None), new["wmsg"]
-    c["autorole"] = role.id if role else None
+    c["autorole"] = rid
     am = c["automod"]
     am["enabled"], am["block_invites"] = bool(d.get("automod_enabled")), bool(d.get("block_invites"))
     am["ng_words"] = new["ng"]
@@ -7670,6 +8017,8 @@ def apply_settings(g: discord.Guild, d: dict) -> None:
     c["warn_limit"], c["warn_timeout_minutes"] = new["wl"], new["wt"]
     c["kaso"]["enabled"], c["kaso"]["channel"], c["kaso"]["threshold"] = bool(d.get("kaso_enabled")), (new["kch"].id if new["kch"] else None), new["th"]
     c["meigen"]["enabled"] = bool(d.get("meigen_enabled"))
+    for k in ("welcome", "leave", "automod", "kaso", "meigen", "log_channel", "autorole", "warn_limit", "warn_timeout_minutes"):
+        orig[k] = c[k]
     store.save()
 
 
@@ -7690,7 +8039,7 @@ async def dash_save(request):
     if request.headers.get("X-Requested-With") != "azq-dashboard":
         raise web.HTTPForbidden()
     try:
-        apply_settings(g, await request.json())
+        apply_settings(g, await request.json(), request["dash_member"])
     except SettingsError as e:
         raise web.HTTPBadRequest(text=str(e))
     return web.json_response({"ok": True})
@@ -7746,7 +8095,7 @@ async def act_verify_save(g, m, d):
     if ur:
         if role and ur.id == role.id:
             raise SettingsError("認証ロールと未認証ロールは別のロールにしてください。")
-        if p := role_problem(sh, ur):
+        if p := role_problem(sh, ur, True):
             raise SettingsError(f"未認証ロール: {p}")
     nums = {"min_account_days": _num(d, "min_account_days", 0, 365, "最低アカウント年齢"), "kick_minutes": _num(d, "kick_minutes", 0, 1440, "未認証キックの時間"),
             "max_attempts": _num(d, "max_attempts", 1, 10, "失敗の上限回数"), "lockout_minutes": _num(d, "lockout_minutes", 1, 1440, "ロック時間")}
@@ -7760,6 +8109,7 @@ async def act_verify_save(g, m, d):
         if not _can_post(ch, me):
             raise SettingsError(f"BOTが #{ch.name} で「チャンネルを見る・メッセージを送信・埋め込みリンク」を行えません。")
     was = v["enabled"]
+    v["revision"] = v.get("revision",0)+1
     v.update(nums, mode=mode, role=role.id if role else None, unverified_role=ur.id if ur else None, panel_title=title, panel_text=text,
              panel_button=btn, violation=d["violation"], suspect_action=d["suspect_action"],
              **{k: bool(d.get(k)) for k in ("bot_check", "block_default_avatar", "block_rejoin", "block_cluster", "block_vpn", "block_alt_ip")})
@@ -7993,7 +8343,8 @@ async def act_verify_approve(g, m, d):
     mem = g.get_member(uid)
     if not mem:
         raise SettingsError("そのメンバーはサーバーにいません。")
-    err = await grant_verification(g, mem, f"手動承認 by {m}(ダッシュボード)")
+    async with _lock_for("member", mem.guild.id, mem.id):
+        err = await grant_verification(g, mem, f"手動承認 by {m}(ダッシュボード)", admin=m)
     if err:
         raise SettingsError(err.replace("⚠️ ", ""))
     return "✅ 認証済みにしました。", _member_view(g, uid)
@@ -8007,18 +8358,18 @@ async def act_verify_revoke(g, m, d):
         raise SettingsError("メンバーまたは認証ロールが見つかりません。")
     if err := hierarchy_error(_shim(g, m), mem):
         raise SettingsError(err)
-    try:
-        if role in mem.roles:
-            await mem.remove_roles(role, reason=f"認証取り消し by {m}(ダッシュボード)")
-        ur = g.get_role(v["unverified_role"]) if v["unverified_role"] else None
-        if ur:
-            await mem.add_roles(ur, reason="認証取り消し")
-    except discord.HTTPException:
-        raise SettingsError("ロールの操作に失敗しました。BOTの権限・ロール順位を確認してください。")
-    verify_fails.pop((g.id, uid), None)
-    verify_lock.pop((g.id, uid), None)
-    v["pending"][str(uid)] = int(time.time())
-    store.save()
+    async with _lock_for("member",g.id,mem.id):
+        try:
+            if role in mem.roles:
+                await mem.remove_roles(role, reason=f"認証取り消し by {m}(ダッシュボード)")
+            ur = g.get_role(v["unverified_role"]) if v["unverified_role"] else None
+            if _safe_auto(g,ur):
+                await mem.add_roles(ur, reason="認証取り消し")
+        except discord.HTTPException:
+            raise SettingsError("ロールの操作に失敗しました。BOTの権限・ロール順位を確認してください。")
+        _invalidate((g.id, mem.id))
+        v["pending"][str(uid)] = int(time.time())
+        store.save()
     await send_log(g, make_embed("↩️ 認証取り消し", f"{mem} (`{uid}`)\n実行者: {m} (ダッシュボード)", YELLOW))
     return "↩️ 認証を取り消しました。", _member_view(g, uid)
 
@@ -8040,7 +8391,9 @@ async def act_verify_bulk(g, m, d):
     cap, done, failed = 1500, 0, 0
     for x in targets[:cap]:
         try:
-            await x.add_roles(role, reason=f"AZQ BOT 一括認証 by {m}(ダッシュボード)")
+            if not await _bulk_grant(g, m, x, role):
+                failed += 1
+                continue
             done += 1
         except discord.HTTPException:
             failed += 1
@@ -8203,11 +8556,15 @@ async def dash_do(request):
             # 経済のセルフ操作(株の売買・ギャンブルなど)は、サーバーのメンバーならだれでも可(自分のアカウントに対してのみ)
             if m is None:
                 raise web.HTTPForbidden()
+            if action != "eco_me" and not eco.cfg(g.id).get("eco_enabled", True):
+                raise SettingsError("このサーバーでは経済機能がオフになっています。")
         else:
             m = _dash_admin_member(request, g)
+        if action in WEB_ECO_ACTIONS:
+            _web_budget(g.id, m.id, action)
         res = await fn(g, m, d)
         msg, data = res if isinstance(res, tuple) else (res, None)
-    except SettingsError as e:
+    except (SettingsError, SrvAdmError) as e:
         raise web.HTTPBadRequest(text=str(e))
     except (ValueError, TypeError, KeyError, AttributeError):
         log.exception("ダッシュボードの操作で想定外のエラー(入力が不正、または不具合): %s", (d.get("action") if isinstance(d, dict) else None))
@@ -9363,17 +9720,13 @@ class LevelStore:
         self._dirty = False
         self._task: Optional[asyncio.Task] = None
         self._lock = threading.Lock()
+        self._flush_gate = asyncio.Lock()
         if os.path.exists(self.path):
             try:
                 with open(self.path, encoding="utf-8") as f:
                     self.data = json.load(f)
             except Exception:
-                log.exception("levels.json を読み込めませんでした。壊れたファイルを levels.json.broken に退避して空で起動します。")
-                try:
-                    os.replace(self.path, self.path + ".broken")
-                except OSError:
-                    pass
-                self.data = {}
+                raise RuntimeError("levels.json の読み込み失敗。原本は変更していません。") from None
 
     def guild(self, gid: int) -> dict:
         g = self.data.setdefault(str(gid), {})
@@ -9384,7 +9737,7 @@ class LevelStore:
     def cfg(self, gid: int) -> dict:
         c = self.guild(gid)["cfg"]
         for k, v in LV_CFG.items():
-            c.setdefault(k, v)
+            c.setdefault(k, copy.deepcopy(v))
         return c
 
     def user(self, gid: int, uid: int) -> dict:
@@ -9413,18 +9766,13 @@ class LevelStore:
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self.path)
+            _sync_parent(self.path)
 
-    async def flush_async(self) -> None:
-        if not self._dirty:
-            return
-        self._dirty = False
-        try:
-            payload = await json_dump_chunked(self.data)
-            await asyncio.get_running_loop().run_in_executor(None, self._write, payload)
-        except Exception:
-            self._dirty = True
-            log.exception("levels.json の保存に失敗しました")
+    async def flush_async(self):
+        return await _flush_store(self)
 
     def flush(self) -> None:
         if not self._dirty:
@@ -9505,7 +9853,7 @@ async def on_message_levels(message: discord.Message) -> None:
     if g is None or m.bot or not isinstance(m, discord.Member):
         return
     cfg = levels.cfg(g.id)
-    if not cfg["enabled"]:
+    if not cfg["enabled"] or not _eligible_xp(g,m,message.channel):
         return
     rec = levels.user(g.id, m.id)
     rec["msg"] += 1
@@ -9553,7 +9901,7 @@ async def vc_xp_watch():
         for ch in list(g.voice_channels):
             if ch.id == afk_id:
                 continue
-            members = [m for m in ch.members if vc_eligible(m)]
+            members = [m for m in ch.members if vc_eligible(m) and _eligible_xp(g,m,ch)]
             if not members or (cfg["vc_need_others"] and len(members) < 2):
                 continue
             for m in members:
@@ -9679,6 +10027,82 @@ def _lv_make_group(name: str):
 level_group = _lv_make_group("level")
 stats_group = _lv_make_group("stats")
 xp_group = _lv_make_group("xp")
+def _eligible_xp(g, member, channel):
+    if member.guild.id != g.id or channel.guild.id != g.id:
+        return False
+    cfg = levels.cfg(g.id)
+    channels = cfg.get("xp_ignore_channels",[])
+    roles = cfg.get("xp_ignore_roles",[])
+    return (channel.id not in channels and getattr(channel,"parent_id",None) not in channels
+            and not any(r.id in roles for r in member.roles))
+
+@level_group.command(name="ignore",description="XP・メッセージ数・VC集計の除外設定 (AutoModとは別)")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.choices(action=[app_commands.Choice(name=s,value=v) for s,v in
+                             (("一覧","list"),("追加","add"),("削除","remove"))])
+async def xp_ignore(interaction:discord.Interaction,action:app_commands.Choice[str],
+                    channel:Optional[discord.abc.GuildChannel]=None,role:Optional[discord.Role]=None):
+    g=interaction.guild
+    cfg=levels.cfg(g.id)
+    if action.value!="list":
+        if (channel is None)==(role is None):
+            return await _eph(interaction,"チャンネルまたはロールを1つ指定してください。")
+        target=channel or role
+        if target.guild.id!=g.id:
+            return await _eph(interaction,"所属先が一致しません。")
+        ids=cfg.setdefault("xp_ignore_channels" if channel else "xp_ignore_roles",[])
+        if action.value=="add" and target.id not in ids:
+            if len(ids)>=100:
+                return await _eph(interaction,"登録上限は100件です。")
+            ids.append(target.id)
+        elif action.value=="remove" and target.id in ids:
+            ids.remove(target.id)
+        levels.save()
+    lines=[f"<#{c}>" for c in cfg.get("xp_ignore_channels",[])]+[f"<@&{r}>" for r in cfg.get("xp_ignore_roles",[])]
+    text="集計の除外対象 " + (" ".join(lines) or "なし")
+    for start in range(0,len(text),1900):
+        send=interaction.followup.send if start else interaction.response.send_message
+        await send(text[start:start+1900],ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+
+def _import_state(st,gid):
+    return json.dumps(st.guild(gid)["users"],separators=(",",":"))
+
+def _import_mark(st,gid):
+    return hashlib.sha256(_import_state(st,gid).encode()).digest()
+
+def _can_import(st,gid):
+    if st is not eco:
+        return True
+    return not ep(gid)["listings"] and not any(r.get("_role_job") or r.get("_market_hold") or r.get("_cash_hold")
+                                            for r in st.guild(gid)["users"].values())
+
+def _stage_import(path, data):
+    os.makedirs(os.path.dirname(path),exist_ok=True)
+    with tempfile.NamedTemporaryFile("w",encoding="utf-8",dir=os.path.dirname(path),delete=False) as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+        return f.name
+
+async def _confirm_import(view,it,st,path,use_max):
+    g=view.guild
+    async with _lock_for("import",g.id,st):
+        payload=_import_state(st,g.id)
+        tmp=await run_heavy(_stage_import,path,payload)
+        try:
+            actor=await g.fetch_member(it.user.id)
+            if (it.guild_id!=g.id or actor.id!=view.owner_id or not actor.guild_permissions.manage_guild
+                    or not _can_import(st,g.id) or hashlib.sha256(payload.encode()).digest()!=view.mark
+                    or _import_state(st,g.id)!=payload):
+                raise SrvAdmError("権限・取引・データを再確認してプレビューを作り直してください。")
+            os.replace(tmp,path)
+            if st is eco:
+                return eco_commit_import(g,view.data,use_max)
+            return lv_commit_import(g,view.data,use_max)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
 
 # ── /level config ──
@@ -9854,7 +10278,7 @@ async def fetch_amari(gid: int, key: str) -> dict:
     """Amari の公式API(開発者向けAPIキーが必要)から、サーバーのレベル全件を取得する"""
     url = f"https://amaribot.com/api/v1/guild/raw/leaderboard/{gid}"
     try:
-        async with bot.session.get(url, headers={"Authorization": key}, timeout=aiohttp.ClientTimeout(total=60)) as r:
+        async with bot.session.get(url, headers={"Authorization": key}, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=60)) as r:
             if r.status in (401, 403):
                 raise SrvAdmError("Amariに拒否されました。APIキーが正しいか確認してください。")
             if r.status == 404:
@@ -9900,9 +10324,10 @@ class ImportConfirmView(discord.ui.View):
     def __init__(self, owner_id: int, guild: discord.Guild, name: str, data: dict):
         super().__init__(timeout=300)
         self.owner_id, self.guild, self.name, self.data, self.used = owner_id, guild, name, data, False
+        self.mark = _import_mark(levels, guild.id)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.owner_id:
+        if interaction.user.id != self.owner_id or interaction.guild_id != self.guild.id or not interaction.user.guild_permissions.manage_guild:
             await interaction.response.send_message("コマンドを実行した本人だけ操作できます。", ephemeral=True)
             return False
         return True
@@ -9914,13 +10339,10 @@ class ImportConfirmView(discord.ui.View):
         self.stop()
         await interaction.response.edit_message(content="⏳ 取り込んでいます…", embed=None, view=None)
         g = self.guild
-        payload = json.dumps(levels.guild(g.id)["users"], separators=(",", ":"))
         try:
-            await run_heavy(_lv_backup_write, g.id, payload)
-        except OSError:
-            log.exception("レベルのバックアップに失敗")
-            return await interaction.edit_original_response(content="❌ バックアップを保存できなかったため、中止しました。(何も変更していません)")
-        lv_commit_import(g, self.data, use_max)
+            unmatched = await _confirm_import(self,interaction,levels,_lv_backup_path(g.id),use_max)
+        except (OSError,discord.HTTPException,SrvAdmError):
+            return await interaction.edit_original_response(content="データ・取引・権限の変更、または保存エラーのため中止しました。プレビューを再作成してください。")
         await send_log(g, make_embed("📥 レベルのインポート", f"{self.name}: {len(self.data):,}人分({'高い方を採用' if use_max else '上書き'})\n"
                                      f"実行者: {interaction.user} (`{interaction.user.id}`)", GREEN))
         await interaction.edit_original_response(
@@ -9992,15 +10414,19 @@ async def lv_import(interaction: discord.Interaction, source: app_commands.Choic
 @lg_guard
 async def lv_undo_import(interaction: discord.Interaction):
     g = interaction.guild
-    users = await run_heavy(_lv_backup_read, g.id)
-    if users is None:
-        raise SrvAdmError("戻せるバックアップがありません。(インポートの実行前に自動で保存されます)")
-    levels.guild(g.id)["users"] = users
-    levels.save()
-    try:
-        os.remove(_lv_backup_path(g.id))
-    except OSError:
-        pass
+    async with _lock_for("import",g.id,levels):
+        mark=_import_mark(levels,g.id)
+        users=await run_heavy(_lv_backup_read,g.id)
+        actor=await g.fetch_member(interaction.user.id)
+        if (not actor.guild_permissions.manage_guild or not _can_import(levels,g.id) or
+                mark!=_import_mark(levels,g.id) or not isinstance(users,dict)):
+            raise SrvAdmError("権限、取引、状態の変更、またはバックアップを確認してください。")
+        levels.guild(g.id)["users"] = users
+        levels.save()
+        try:
+            os.remove(_lv_backup_path(g.id))
+        except OSError:
+            pass
     await send_log(g, make_embed("↩️ レベルのインポートを取り消し", f"実行者: {interaction.user} (`{interaction.user.id}`)", YELLOW))
     await eph(interaction, f"✅ 取り込み前の状態({len(users):,}人分)に戻しました。")
 
@@ -10274,24 +10700,13 @@ class EcoStore:
         self._dirty = False
         self._task: Optional[asyncio.Task] = None
         self._lock = threading.Lock()
+        self._flush_gate = asyncio.Lock()
         if os.path.exists(self.path):
             try:
                 with open(self.path, encoding="utf-8") as f:
                     self.data = json.load(f)
             except Exception:
-                log.exception("economy.json を読み込めませんでした。")
-                bak = self.path + ".bak"
-                try:
-                    with open(bak, encoding="utf-8") as f:
-                        self.data = json.load(f)
-                    log.warning("バックアップ(economy.json.bak)から経済データを復旧しました")
-                except Exception:
-                    log.exception("バックアップからの復旧にも失敗しました。壊れたファイルを economy.json.broken に退避して空で起動します。")
-                    try:
-                        os.replace(self.path, self.path + ".broken")
-                    except OSError:
-                        pass
-                    self.data = {}
+                raise RuntimeError("economy.json を読み込めません。バックアップと照合後に再起動してください") from None
 
     def guild(self, gid: int) -> dict:
         g = self.data.setdefault(str(gid), {})
@@ -10367,23 +10782,18 @@ class EcoStore:
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
             try:
                 if os.path.exists(self.path) and os.path.getsize(self.path) > 0:
                     shutil.copyfile(self.path, self.path + ".bak")
             except OSError:
                 log.warning("economy.json のバックアップを作成できませんでした")
             os.replace(tmp, self.path)
+            _sync_parent(self.path)
 
-    async def flush_async(self) -> None:
-        if not self._dirty:
-            return
-        self._dirty = False
-        try:
-            payload = await json_dump_chunked(self.data)
-            await asyncio.get_running_loop().run_in_executor(None, self._write, payload)
-        except Exception:
-            self._dirty = True
-            log.exception("economy.json の保存に失敗しました")
+    async def flush_async(self):
+        return await _flush_store(self)
 
     def flush(self) -> None:
         if not self._dirty:
@@ -10398,14 +10808,8 @@ class EcoStore:
 
 eco = EcoStore(DATA_DIR)
 atexit.register(eco.flush)
-_eco_locks: dict = {}
-
-
 def eco_lock(gid: int, uid: int) -> asyncio.Lock:
-    if len(_eco_locks) > 5000:
-        for k in [k for k, v in _eco_locks.items() if not v.locked()]:
-            _eco_locks.pop(k, None)
-    return _eco_locks.setdefault((gid, uid), asyncio.Lock())
+    return _lock_for("eco",gid,uid)
 
 
 # ───────────────────────── 残高の増減(awaitを挟まないので、同時に呼ばれても二重にならない) ─────────────────────────
@@ -10909,6 +11313,8 @@ def eco_give_item(rec: dict, iid: str, n: int) -> None:
 
 
 def eco_remove_item(rec: dict, iid: str, n: int) -> None:
+    if n <= 0 or rec["items"].get(iid,0)<n:
+        raise SrvAdmError("所持数が不足しています。")
     left = rec["items"].get(iid, 0) - n
     if left > 0:
         rec["items"][iid] = left
@@ -10934,14 +11340,14 @@ def eco_buy(g: discord.Guild, m: discord.Member, iid: str, n: int) -> str:
     if rec["items"].get(iid, 0) + n > ECO_HAVE_MAX:
         raise SrvAdmError("持てる上限を超えます。")
     cost = it["price"] * n
-    if not eco_take(g.id, m.id, cost):
-        raise SrvAdmError(f"所持金が足りません。(必要 {eco_fmt(g.id, cost)} / 所持金 {eco_fmt(g.id, rec['bal'])})")
-    if it["stock"] > 0:
-        it["stock"] -= n
-    eco_give_item(rec, iid, n)
-    eco.save()
-    return f"🛒 {eco_iname(it)} を **{n}個** 購入しました。(-{eco_fmt(g.id, cost)} / 残高 {eco_fmt(g.id, rec['bal'])})"
-
+    with _trade(g.id,[m.id],item=iid):
+        if not eco_take(g.id, m.id, cost):
+            raise SrvAdmError(f"所持金が足りません。(必要 {eco_fmt(g.id, cost)} / 所持金 {eco_fmt(g.id, rec['bal'])})")
+        if it["stock"] > 0:
+            it["stock"] -= n
+        eco_give_item(rec, iid, n)
+        eco.save()
+        return f"🛒 {eco_iname(it)} を **{n}個** 購入しました。(-{eco_fmt(g.id, cost)} / 残高 {eco_fmt(g.id, rec['bal'])})"
 
 def eco_sell(g: discord.Guild, m: discord.Member, iid: str, n: int) -> str:
     it = eco_item(g.id, iid)
@@ -10950,9 +11356,10 @@ def eco_sell(g: discord.Guild, m: discord.Member, iid: str, n: int) -> str:
     rec = eco.user(g.id, m.id)
     if rec["items"].get(iid, 0) < n:
         raise SrvAdmError(f"持っている数が足りません。(所持 {rec['items'].get(iid, 0)}個)")
-    eco_remove_item(rec, iid, n)
-    got = eco_change(g.id, m.id, it["sell"] * n)
-    return f"💱 {eco_iname(it)} を **{n}個** 売却しました。(+{eco_fmt(g.id, got)} / 残高 {eco_fmt(g.id, rec['bal'])})"
+    with _trade(g.id,[m.id]):
+        eco_remove_item(rec, iid, n)
+        got = eco_change(g.id, m.id, it["sell"] * n)
+        return f"💱 {eco_iname(it)} を **{n}個** 売却しました。(+{eco_fmt(g.id, got)} / 残高 {eco_fmt(g.id, rec['bal'])})"
 
 
 # ───────────────────────── ブラックジャック・ルーレット・じゃんけんの計算 ─────────────────────────
@@ -11507,6 +11914,8 @@ async def moneytop_cmd(interaction: discord.Interaction, page: app_commands.Rang
 @lg_guard
 async def pay_cmd(interaction: discord.Interaction, user: discord.Member, amount: app_commands.Range[int, 1, ECO_MAX], fee_on_me: bool = False):
     g, m = interaction.guild, interaction.user
+    if user.guild.id != g.id:
+        raise SrvAdmError("サーバーが一致しません。")
     c = eco.cfg(g.id)
     if not c["pay_enabled"]:
         raise SrvAdmError("このサーバーでは、送金が無効になっています。")
@@ -11520,11 +11929,12 @@ async def pay_cmd(interaction: discord.Interaction, user: discord.Member, amount
         net, total = amount - fee, amount     # 手数料は送る金額から引かれる
     if eco.peek(g.id, user.id)["bal"] + net > ECO_MAX:
         raise SrvAdmError("相手の所持金が上限を超えてしまうため、送金できません。")
-    if not eco_take(g.id, m.id, total):
-        raise SrvAdmError(f"所持金が足りません。(必要 {eco_fmt(g.id, total)} / 所持金 {eco_fmt(g.id, eco.peek(g.id, m.id)['bal'])})")
-    eco_change(g.id, user.id, net)
-    eco_tx(g.id, user.id, net, f"送金 from {m.id}", m.id)
-    eco_tx(g.id, m.id, -total, f"送金 to {user.id}", m.id)
+    with _trade(g.id,[user.id,m.id]):
+        if not eco_take(g.id, m.id, total):
+            raise SrvAdmError(f"所持金が足りません。(必要 {eco_fmt(g.id, total)} / 所持金 {eco_fmt(g.id, eco.peek(g.id, m.id)['bal'])})")
+        eco_change(g.id, user.id, net)
+        eco_tx(g.id, user.id, net, f"送金 from {m.id}", m.id)
+        eco_tx(g.id, m.id, -total, f"送金 to {user.id}", m.id)
     text = f"💸 {user.mention} に **{eco_fmt(g.id, amount)}** を送金しました。"
     if fee and fee_on_me:
         text += f"\n(手数料 {c['pay_fee']}% = {eco_fmt(g.id, fee)} はあなたが負担。相手には {eco_fmt(g.id, net)} がそのまま届き、あなたは合計 {eco_fmt(g.id, total)} を支払いました)"
@@ -11850,7 +12260,7 @@ async def stock_portfolio(interaction: discord.Interaction, user: Optional[disco
 # ・株の売買・ギャンブル・残高・保有株は、サーバーのメンバーならだれでも(自分のアカウントに対して)Webから行える
 # ・設定の変更・他人の所持金の操作は、従来どおりサーバー管理者だけ
 
-ECO_STOCK_ADMIN_ID = 1453953586626166899  # /economyweb で株価を自由に動かせる専用ユーザー(それ以外の人には操作UIすら出ない)
+ECO_STOCK_ADMIN_ID = int(os.getenv("AZQ_OPERATOR_ID") or 0)
 
 WEB_ECO_ACTIONS = frozenset({"eco_me", "eco_stock_buy", "eco_stock_sell", "eco_coinflip", "eco_roulette",
                              "eco_bj", "eco_bj_hit", "eco_bj_stand", "eco_loan_repay", "eco_item_buy",
@@ -12480,6 +12890,8 @@ async def eco_use(g: discord.Guild, m: discord.Member, iid: str, n: int) -> str:
     it = eco_item(g.id, iid)
     async with eco_lock(g.id, m.id):
         rec = eco.user(g.id, m.id)
+        if m.guild.id != g.id or rec.get("_role_job"):
+            raise SrvAdmError("前回の処理結果を確認しています。")
         kind = it["kind"]
         if kind == "normal":
             raise SrvAdmError("このアイテムは使用できません。(コレクション・売買用です)")
@@ -12518,22 +12930,7 @@ async def eco_use(g: discord.Guild, m: discord.Member, iid: str, n: int) -> str:
             rec["buffs"][iid] = {"exp": now + dur, "pct": int(it["value"])}
             text = f"{name} を使いました。\n⚡ **{_fmt_seconds(dur)}** の間、`/daily` `/work` の収入と、株を売ったときの**利益**が **+{it['value']}%** になります。(株は利益が出たときだけ。損失には倍率はかかりません)"
         else:  # role
-            role = g.get_role(it["role"] or 0)
-            if role is None:
-                raise SrvAdmError("このアイテムのロールが見つかりません。管理者に連絡してください。")
-            if not bot_can_grant(g, role) or dangerous(role):
-                raise SrvAdmError("BOTがこのロールを付与できません。管理者にBOTの権限・ロール順位の確認を依頼してください。")
-            try:
-                await m.add_roles(role, reason=f"AZQ BOT アイテム使用: {it['name']}")
-            except discord.HTTPException:
-                raise SrvAdmError("ロールの付与に失敗しました。BOTの権限・ロール順位を確認してください。")
-            c = lg.get(g.id)
-            c["temp_roles"] = [t for t in c["temp_roles"] if not (t["u"] == m.id and t["r"] == role.id)]
-            if it["duration"] > 0:
-                c["temp_roles"].append({"u": m.id, "r": role.id, "exp": now + it["duration"], "by": 0})
-                cap(c["temp_roles"], 5000)
-            lg.save()
-            text = f"{name} を使いました。\n🏷️ {role.mention} を付与しました。" + (f"({_fmt_seconds(it['duration'])}後に外れます)" if it["duration"] > 0 else "")
+            return await _use_role(g,m,iid,copy.deepcopy(it))
         eco_remove_item(rec, iid, n)
         if it["cooldown"] > 0:
             rec["cd"][iid] = now + it["cooldown"]
@@ -12571,6 +12968,8 @@ async def item_inventory(interaction: discord.Interaction):
 @app_commands.describe(user="渡す相手", item="渡すアイテム", amount="個数(既定1)")
 @lg_guard
 async def item_give(interaction: discord.Interaction, user: discord.Member, item: str, amount: app_commands.Range[int, 1, 1000] = 1):
+    if user.guild.id != interaction.guild_id:
+        raise SrvAdmError("サーバーが一致しません。")
     g, m = interaction.guild, interaction.user
     _eco_not_bot(user)
     if user.id == m.id:
@@ -12583,9 +12982,10 @@ async def item_give(interaction: discord.Interaction, user: discord.Member, item
     dst = eco.user(g.id, user.id)
     if dst["items"].get(iid, 0) + amount > ECO_HAVE_MAX:
         raise SrvAdmError("相手が持てる上限を超えます。")
-    eco_remove_item(src, iid, amount)
-    eco_give_item(dst, iid, amount)
-    eco.save()
+    with _trade(g.id,[user.id,m.id]):
+        eco_remove_item(src, iid, amount)
+        eco_give_item(dst, iid, amount)
+        eco.save()
     await interaction.response.send_message(f"🎁 {user.mention} に {eco_iname(it)} を **{amount}個** 渡しました。", allowed_mentions=discord.AllowedMentions(users=[user]))
 
 
@@ -13339,9 +13739,10 @@ class EcoImportView(discord.ui.View):
     def __init__(self, owner_id: int, guild: discord.Guild, name: str, data: dict):
         super().__init__(timeout=300)
         self.owner_id, self.guild, self.name, self.data, self.used = owner_id, guild, name, data, False
+        self.mark = _import_mark(eco, guild.id)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.owner_id:
+        if interaction.user.id != self.owner_id or interaction.guild_id != self.guild.id or not interaction.user.guild_permissions.manage_guild:
             await interaction.response.send_message("コマンドを実行した本人だけ操作できます。", ephemeral=True)
             return False
         return True
@@ -13353,13 +13754,10 @@ class EcoImportView(discord.ui.View):
         self.stop()
         await interaction.response.edit_message(content="⏳ 取り込んでいます…", embed=None, view=None)
         g = self.guild
-        payload = json.dumps(eco.guild(g.id)["users"], separators=(",", ":"))
         try:
-            await run_heavy(_eco_backup_write, g.id, payload)
-        except OSError:
-            log.exception("経済データのバックアップに失敗")
-            return await interaction.edit_original_response(content="❌ バックアップを保存できなかったため、中止しました。(何も変更していません)")
-        unmatched = eco_commit_import(g, self.data, use_max)
+            unmatched = await _confirm_import(self,interaction,eco,_eco_backup_path(g.id),use_max)
+        except (OSError,discord.HTTPException,SrvAdmError):
+            return await interaction.edit_original_response(content="データ・取引・権限の変更、または保存エラーのため中止しました。プレビューを再作成してください。")
         await send_log(g, make_embed("📥 所持金のインポート", f"{self.name}: {len(self.data):,}人分({'高い方を採用' if use_max else '上書き'})\n実行者: {interaction.user} (`{interaction.user.id}`)", GREEN))
         note = (f"\n⚠️ ショップに無いアイテムは取り込んでいません: " + "、".join(f"{k}×{v}" for k, v in list(unmatched.items())[:10])) if unmatched else ""
         await interaction.edit_original_response(
@@ -13417,15 +13815,19 @@ async def money_import(interaction: discord.Interaction, file: discord.Attachmen
 @lg_guard
 async def money_undo_import(interaction: discord.Interaction):
     g = interaction.guild
-    users = await run_heavy(_eco_backup_read, g.id)
-    if users is None:
-        raise SrvAdmError("戻せるバックアップがありません。(インポートの実行前に自動で保存されます)")
-    eco.guild(g.id)["users"] = users
-    eco.save()
-    try:
-        os.remove(_eco_backup_path(g.id))
-    except OSError:
-        pass
+    async with _lock_for("import",g.id,eco):
+        mark=_import_mark(eco,g.id)
+        users=await run_heavy(_eco_backup_read,g.id)
+        actor=await g.fetch_member(interaction.user.id)
+        if (not actor.guild_permissions.manage_guild or not _can_import(eco,g.id) or
+                mark!=_import_mark(eco,g.id) or not isinstance(users,dict)):
+            raise SrvAdmError("権限、取引、状態の変更、またはバックアップを確認してください。")
+        eco.guild(g.id)["users"] = users
+        eco.save()
+        try:
+            os.remove(_eco_backup_path(g.id))
+        except OSError:
+            pass
     await send_log(g, make_embed("↩️ 所持金のインポートを取り消し", f"実行者: {interaction.user} (`{interaction.user.id}`)", YELLOW))
     await eph(interaction, f"✅ 取り込み前の状態({len(users):,}人分)に戻しました。")
 
@@ -13828,6 +14230,8 @@ class RoleShopView(discord.ui.View):
         self.add_item(self.buy_btn)
 
     async def buy(self, interaction: discord.Interaction):
+        if interaction.guild_id != self.g.id:
+            return await _eph(interaction,"サーバーが違います。")
         iid = self.chosen
         it = self.map.get(iid) if iid else None
         role = self.g.get_role(it.get("role") or 0) if it else None
@@ -13835,12 +14239,21 @@ class RoleShopView(discord.ui.View):
             return await interaction.response.send_message("このロールは現在販売されていません。もう一度 `/roles` を実行してください。", ephemeral=True)
         if it.get("duration", 0) <= 0 and role in interaction.user.roles:
             return await interaction.response.send_message(f"あなたはすでに {role.mention} を持っています。", ephemeral=True)
+        if not _safe_auto(self.g,role) or interaction.guild_id!=self.g.id:
+            return await interaction.response.send_message("このロールは付与できません。",ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
         try:
-            bought = eco_buy(self.g, interaction.user, iid, 1)
-            used = await eco_use(self.g, interaction.user, iid, 1)
+            if not _admit("shop",(self.g.id,interaction.user.id),1,3):
+                raise SrvAdmError("少し待ってからもう一度お試しください。")
+            async with _lock_for("shop",self.g.id,interaction.user.id):
+                latest=eco_item(self.g.id,iid)
+                if latest.get("role")!=role.id or latest.get("kind")!="role":
+                    raise SrvAdmError("商品が変わりました。ショップを開き直してください。")
+                bought = eco_buy(self.g, interaction.user, iid, 1)
+                used = await eco_use(self.g, interaction.user, iid, 1)
         except SrvAdmError as e:
-            return await interaction.response.send_message(f"❌ {e}", ephemeral=True)
-        await interaction.response.send_message(f"✅ {bought}\n{used}", ephemeral=True)
+            return await interaction.followup.send(f"❌ {e}", ephemeral=True)
+        await interaction.followup.send(f"✅ {bought}\n{used}", ephemeral=True)
 
 
 @bot.tree.command(name="roles", description="コインで買えるロールの一覧を表示し、その場で購入できます")
@@ -13998,11 +14411,17 @@ def ep_next(gid: int) -> str:
 def ep_credit(gid: int, uid: int, n: int) -> None:
     """借金の自動返済を通さず、そのまま残高に戻す(預かっていたお金の返却用)"""
     rec = eco.user(gid, uid)
-    rec["bal"] = min(ECO_MAX, rec["bal"] + int(n))
+    _credit_cash(rec,int(n))
     eco.save()
 
 
 def ep_dm(uid: int, text: str) -> None:
+    if _notices is not None:
+        _notices.append((uid,text))
+        return
+    if len(_hint_tasks)>=100:
+        log.warning("DM通知枠が上限に達しました")
+        return
     u = bot.get_user(uid)
     if u:
         t = asyncio.create_task(try_dm(u, text))
@@ -14031,7 +14450,226 @@ def ep_find_member(g: discord.Guild, text: str) -> discord.Member:
 
 
 # ───────────── フリマ(固定価格)とオークション ─────────────
+market_group = app_commands.Group(name="market", description="アイテムの個人間売買(フリマ)とオークション", guild_only=True)
+# Journal protects the market and role reservations. Existing JSON remains the main store.
+_db = sqlite3.connect(os.path.join(DATA_DIR,"azq-guard.sqlite3"),timeout=1)
+_db.execute("PRAGMA synchronous=FULL")
+_db.executescript("""
+CREATE TABLE IF NOT EXISTS attempts(gid INTEGER,uid INTEGER,n INTEGER,start REAL,until REAL,PRIMARY KEY(gid,uid));
+CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY AUTOINCREMENT,gid INTEGER,payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS snapshots(gid INTEGER PRIMARY KEY, rev INTEGER NOT NULL);
+""")
+for _g,_u,_n,_ts,_until in _db.execute("SELECT * FROM attempts"):
+    if _ts > time.time()-900 and _n:
+        verify_fails[(_g,_u)] = [_n,_ts]
+    if _until > time.time():
+        verify_lock[(_g,_u)] = _until
 
+def _journal_watermark():
+    return _db.execute("SELECT max(id) FROM changes").fetchone()[0]
+
+def _prune_journal(mark):
+    with _db:
+        for gid,rev in _db.execute("SELECT gid,max(id) FROM changes WHERE id<=? GROUP BY gid",(mark,)).fetchall():
+            _db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?)",(gid,rev))
+        _db.execute("DELETE FROM changes WHERE id<=?",(mark,))
+
+def _restore_market():
+    known = dict(_db.execute("SELECT gid,max(rev) FROM (SELECT gid,rev FROM snapshots UNION ALL SELECT gid,id AS rev FROM changes) GROUP BY gid"))
+    for gid, data in eco.data.items():
+        if data.get("_guard_rev",0)>known.get(int(gid),0):
+            raise RuntimeError("取引記録が不足しています。対応するSQLiteファイルが必要です。")
+    for gid,rev in _db.execute("SELECT * FROM snapshots"):
+        if eco.data.get(str(gid),{}).get("_guard_rev",0)<rev:
+            raise RuntimeError("経済ファイルと取引記録の世代が一致しません。同じバックアップを使用してください。")
+    for seq,gid,payload in _db.execute("SELECT id,gid,payload FROM changes ORDER BY id"):
+        g = eco.guild(gid)
+        if g.get("_guard_rev",0)>=seq:
+            continue
+        state = json.loads(payload)
+        _apply_market(gid,state)
+        g["_guard_rev"] = seq
+        eco._dirty = True
+
+def _market_state(gid,uids,lid=None,item=None):
+    g = eco.guild(gid)
+    e = ep(gid)
+    return dict(users={str(u):g["users"].get(str(u)) for u in uids if u is not None},
+                lid=lid, listing=e["listings"].get(lid), number=e["seq"],
+                item=item, product=g["items"].get(item))
+
+def _apply_market(gid, state):
+    g = eco.guild(gid)
+    e = ep(gid)
+    e["seq"] = state["number"]
+    def set_value(table,k,v):
+        if k is None:
+            return
+        if v is None:
+            table.pop(k,None)
+        elif k in table:
+            table[k].clear()
+            table[k].update(v)
+        else:
+            table[k] = v
+    for uid,rec in state["users"].items():
+        set_value(g["users"],uid,rec)
+    set_value(e["listings"],state["lid"],state["listing"])
+    set_value(g["items"],state["item"],state["product"])
+    for entry in state.get("entries",[]):
+        g["log"].append(entry)
+        cap(g["log"],3000)
+
+_notices = None
+@contextmanager
+def _trade(gid, users, lid=None, item=None):
+    global _notices
+    if _notices is not None:
+        raise RuntimeError("nested transaction")
+    snapshot = copy.deepcopy(_market_state(gid,users,lid,item))
+    g = eco.guild(gid)
+    log_before = list(g["log"])
+    _notices = []
+    try:
+        yield
+        state = _market_state(gid,users,lid,item)
+        if g["log"] and (not log_before or g["log"][-1] is not log_before[-1]):
+            previous = {id(r) for r in log_before}
+            state["entries"] = [r for r in g["log"] if id(r) not in previous]
+        payload = json.dumps(state,ensure_ascii=False,separators=(",",":"))
+        with _db:
+            rev = _db.execute("INSERT INTO changes(gid,payload) VALUES (?,?)",(gid,payload)).lastrowid
+    except BaseException:
+        _apply_market(gid,snapshot)
+        g["log"][:] = log_before
+        raise
+    finally:
+        notices, _notices = _notices,None
+    g["_guard_rev"] = rev
+    eco.save()
+    for uid,msg in notices:
+        try:
+            ep_dm(uid,msg)
+        except Exception:
+            log.warning("取引通知を送信できませんでした guild=%s",gid)
+
+def _market_op(fn):
+    @functools.wraps(fn)
+    def commit(g,m,*args,**kwargs):
+        if m.guild.id != g.id:
+            raise SrvAdmError("サーバーが一致しません")
+        e = ep(g.id)
+        if fn.__name__=="mk_create":
+            lid = str(e["seq"]+1)
+            item = args[0] if args else kwargs["iid"]
+        else:
+            lid = str(args[0] if args else kwargs["lid"])
+            item = e["listings"].get(lid,{}).get("item")
+        listing = e["listings"].get(lid,{})
+        with _trade(g.id,[m.id,listing.get("bidder"),listing.get("seller")],lid,item):
+            return fn(g,m,*args,**kwargs)
+    return commit
+
+def _credit_item(rec,iid,n):
+    accepted = min(n, max(0,ECO_HAVE_MAX-rec["items"].get(iid,0)))
+    if accepted:
+        eco_give_item(rec,iid,accepted)
+    if accepted < n:
+        hold = rec.setdefault("_market_hold",{})
+        hold[iid] = hold.get(iid,0)+n-accepted
+    return n-accepted
+
+def _credit_cash(rec,n):
+    accepted = min(n,max(0,ECO_MAX-rec["bal"]))
+    rec["bal"] += accepted
+    if accepted < n:
+        rec["_cash_hold"] = rec.get("_cash_hold",0)+n-accepted
+    return n-accepted
+
+@market_group.command(name="claim",description="上限を超えた取引の預かり金・アイテムを受け取ります")
+@lg_guard
+async def market_claim(interaction:discord.Interaction):
+    gid, uid = interaction.guild_id, interaction.user.id
+    rec = eco.user(gid,uid)
+    with _trade(gid,[uid]):
+        cash = rec.pop("_cash_hold",0)
+        left = _credit_cash(rec,cash)
+        items = rec.pop("_market_hold",{})
+        remaining = sum(_credit_item(rec,i,n) for i,n in items.items())
+    await interaction.response.send_message(
+        f"受取額 {cash-left:,} / 個数 {sum(items.values())-remaining:,}。残りの預かり金 {left:,} / 個数 {remaining:,}",
+        ephemeral=True)
+
+async def _finish_reservation(g,uid,rec,job,success):
+    if rec.get("_role_job") != job:
+        return
+    if success and job["exp"]:
+        c = lg.get(g.id)
+        rows = c["temp_roles"]
+        row = next((t for t in rows if (t["u"],t["r"])==(uid,job["rid"])),None)
+        if row is None:
+            rows.append({"u":uid,"r":job["rid"],"exp":job["exp"],"by":0})
+        else:
+            row["exp"] = max(row["exp"],job["exp"])
+        lg.save()
+        if not await lg.flush_async():
+            raise SrvAdmError("期限記録の保存を再試行します。")
+    with _trade(g.id,[uid]):
+        if not success:
+            _credit_item(rec,job["iid"],1)
+        elif job["cd"]:
+            rec["cd"][job["iid"]] = job["cd"]
+        rec.pop("_role_job",None)
+
+async def _use_role(g,m,iid,it):
+    rid = it["role"]
+    async with _lock_for("role",g.id,m.id,rid):
+        role = g.get_role(rid or 0)
+        current = await g.fetch_member(m.id)
+        rec = eco.user(g.id,m.id)
+        if (not _safe_auto(g,role) or current.joined_at!=m.joined_at or rec.get("_role_job")
+                or eco.guild(g.id)["items"].get(iid) != it or rec["items"].get(iid,0)<1):
+            raise SrvAdmError("権限・所持数または処理中のロールを確認してください。")
+        rows = lg.get(g.id)["temp_roles"]
+        prior = next((r for r in rows if (r["u"],r["r"])==(m.id,rid)),None)
+        if role in current.roles and (not prior or not it["duration"]):
+            raise SrvAdmError("既に取得済みです。アイテムは所持品に残ります。")
+        if it["duration"] and not prior and len(rows)>=5000:
+            raise SrvAdmError("期限付きロールが上限です。")
+        now = time.time()
+        job = dict(iid=iid,rid=rid,created=now,cd=now+it["cooldown"] if it["cooldown"] else 0,
+                   exp=(max(now,prior["exp"] if prior else now)+it["duration"]) if it["duration"] else 0)
+        with _trade(g.id,[m.id],item=iid):
+            eco_remove_item(rec,iid,1)
+            rec["_role_job"] = job
+        try:
+            await current.add_roles(role,reason="AZQ BOT ロール商品")
+        except (discord.HTTPException,TimeoutError):
+            raise SrvAdmError("付与結果を確認中です。未付与ならアイテムを戻します。") from None
+        await _finish_reservation(g,m.id,rec,job,True)
+        return f"ロール {role.mention} を付与しました。"+(f"期限 <t:{int(job['exp'])}:R>" if job["exp"] else "")
+
+async def _reconcile_jobs(g):
+    for uid,rec in list(eco.data.get(str(g.id),{}).get("users",{}).items()):
+        job = rec.get("_role_job")
+        if not job or time.time()-job["created"] < 60:
+            continue
+        try:
+            async with eco_lock(g.id,int(uid)), _lock_for("role",g.id,int(uid),job["rid"]):
+                if rec.get("_role_job") != job:
+                    continue
+                try:
+                    member = await g.fetch_member(int(uid))
+                    ok = any(r.id==job["rid"] for r in member.roles)
+                except discord.NotFound:
+                    ok = False
+                await _finish_reservation(g,int(uid),rec,job,ok)
+        except (discord.HTTPException,SrvAdmError):
+            log.warning("ロール付与の照合保留 guild=%s",g.id)
+
+_restore_market()
+
+@_market_op
 def mk_create(g, m, iid: str, n: int, price: int, kind: str, minutes: int, buyout: int = 0) -> str:
     eco_feature(g.id, "auction_enabled" if kind == "auction" else "market_enabled", "オークション" if kind == "auction" else "フリマ")
     e, it = ep(g.id), eco_item(g.id, iid)
@@ -14057,13 +14695,19 @@ def mk_create(g, m, iid: str, n: int, price: int, kind: str, minutes: int, buyou
 
 
 def _mk_deliver(g, l: dict, buyer: int, pay: int) -> None:
-    ep(g.id)["listings"].pop(l["id"], None)
-    eco_give_item(eco.user(g.id, buyer), l["item"], l["n"])
+    if ep(g.id)["listings"].get(l["id"]) is not l:
+        raise SrvAdmError("精算済みです")
+    del ep(g.id)["listings"][l["id"]]
+    held = _credit_item(eco.user(g.id,buyer),l["item"],l["n"])
     fee = pay * EP_FEE // 100
-    eco_change(g.id, l["seller"], pay - fee)
-    eco_tx(g.id, l["seller"], pay - fee, f"出品売却 #{l['id']} (手数料{fee})")
-    eco.save()
-    ep_dm(l["seller"], f"💰 {g.name}: #{l['id']} {ep_iname(g.id, l['item'])} ×{l['n']} が **{pay:,}** で売れました。(手数料 {fee:,} を引いて {pay - fee:,} 入金)")
+    actual = eco_change(g.id,l["seller"],pay-fee)
+    rest = pay-fee-actual
+    if rest:
+        _credit_cash(eco.user(g.id,l["seller"]),rest)
+    eco_tx(g.id,l["seller"],actual,f"出品売却 #{l['id']} 手数料{fee} 預かり{rest}")
+    if held:
+        ep_dm(buyer,"所持上限の超過分は /market claim で受け取れます。")
+    ep_dm(l["seller"],f"{g.name}: #{l['id']} 売上(返済含む) {actual:,}、手数料 {fee:,}、預かり {rest:,}。超過分は /market claim で受取。")
     ep_dm(buyer, f"🎁 {g.name}: #{l['id']} {ep_iname(g.id, l['item'])} ×{l['n']} を落札/購入しました。")
 
 
@@ -14074,6 +14718,7 @@ def _mk_get(g, lid) -> dict:
     return l
 
 
+@_market_op
 def mk_buy(g, m, lid) -> str:
     l = _mk_get(g, lid)
     eco_feature(g.id, "auction_enabled" if l["kind"] == "auction" else "market_enabled", "オークション" if l["kind"] == "auction" else "フリマ")
@@ -14091,6 +14736,7 @@ def mk_buy(g, m, lid) -> str:
     return f"🛒 #{l['id']} {ep_iname(g.id, l['item'])} ×{l['n']} を {eco_fmt(g.id, price)} で購入しました。"
 
 
+@_market_op
 def mk_bid(g, m, lid, amount: int) -> str:
     eco_feature(g.id, "auction_enabled", "オークション")
     l = _mk_get(g, lid)
@@ -14104,7 +14750,7 @@ def mk_bid(g, m, lid, amount: int) -> str:
     if amount < low:
         raise SrvAdmError(f"入札額は {low:,} 以上にしてください。(現在の最高額に5%以上の上乗せが必要)")
     if l["buyout"] and amount >= l["buyout"]:
-        return mk_buy(g, m, lid)
+        return mk_buy.__wrapped__(g, m, lid)
     if not eco_take(g.id, m.id, amount):
         raise SrvAdmError(f"所持金が足りません。(入札額 {eco_fmt(g.id, amount)})")
     if l["bidder"]:
@@ -14118,6 +14764,7 @@ def mk_bid(g, m, lid, amount: int) -> str:
     return f"✅ #{l['id']} に {eco_fmt(g.id, amount)} で入札しました。(上回られると自動で返却されます)"
 
 
+@_market_op
 def mk_cancel(g, m, lid) -> str:
     l = ep(g.id)["listings"].get(str(lid))
     if not l or l["seller"] != m.id:
@@ -14125,21 +14772,23 @@ def mk_cancel(g, m, lid) -> str:
     if l["bidder"]:
         raise SrvAdmError("入札があるため取り消せません。終了を待ってください。")
     ep(g.id)["listings"].pop(l["id"])
-    eco_give_item(eco.user(g.id, m.id), l["item"], l["n"])
+    _credit_item(eco.user(g.id, m.id), l["item"], l["n"])
     eco.save()
     return f"✅ #{l['id']} を取り消し、アイテムを戻しました。"
 
 
 def mk_settle(g) -> None:
     now = time.time()
-    for l in [l for l in ep(g.id)["listings"].values() if l["end"] <= now]:
-        if l["bidder"]:
-            _mk_deliver(g, l, l["bidder"], l["cur"])
-        else:
-            ep(g.id)["listings"].pop(l["id"], None)
-            eco_give_item(eco.user(g.id, l["seller"]), l["item"], l["n"])
-            eco.save()
-            ep_dm(l["seller"], f"⌛ {g.name}: #{l['id']} {ep_iname(g.id, l['item'])} ×{l['n']} は売れずに終了しました。アイテムを返却しました。")
+    due = [l for l in ep(g.id)["listings"].values() if l["end"] <= now]
+    for l in due[:32]:
+        with _trade(g.id,[l["seller"],l["bidder"]],l["id"],l["item"]):
+            if l["bidder"]:
+                _mk_deliver(g, l, l["bidder"], l["cur"])
+            else:
+                ep(g.id)["listings"].pop(l["id"], None)
+                _credit_item(eco.user(g.id, l["seller"]), l["item"], l["n"])
+                eco.save()
+                ep_dm(l["seller"], f"⌛ {g.name}: #{l['id']} {ep_iname(g.id, l['item'])} ×{l['n']} は売れずに終了しました。アイテムを返却しました。")
 
 
 # ───────────── ユーザー同士の貸し借り ─────────────
@@ -14157,6 +14806,8 @@ def loan_offer(g, m, borrower, amt: int, rate: int, days: int) -> str:
         raise SrvAdmError("同時に貸し出せるのは10件までです。")
     if sum(1 for l in e["loans"].values() if l["borrower"] == borrower.id and l["st"] == "active") >= EP_LOAN_LIMIT:
         raise SrvAdmError(f"相手はすでに{EP_LOAN_LIMIT}件借りています。")
+    if not _admit("loan-offer", (g.id, m.id, borrower.id), 3, 3600):    # 申し込みと取り消しの繰り返しによるDM連投を防ぐ
+        raise SrvAdmError("同じ相手への申し込みは1時間に3回までです。しばらくしてからお試しください。")
     lid = ep_next(g.id)
     owed = amt + amt * rate // 100
     e["loans"][lid] = {"id": lid, "lender": m.id, "borrower": borrower.id, "amt": amt, "rate": rate, "days": days, "owed": owed,
@@ -14342,7 +14993,8 @@ def co_invest(g, m, cid, amount: int) -> str:
         raise SrvAdmError("所持金が足りません。")
     co["inv"][str(m.id)] = co["inv"].get(str(m.id), 0) + amount
     eco.save()
-    ep_dm(co["owner"], f"🏢 {g.name}: 「{co['name']}」に {m.display_name} さんが {amount:,} 出資しました。")
+    if _admit("invest-dm", (g.id, m.id, co["owner"]), 3, 3600):    # 少額出資の繰り返しによるDM連投を防ぐ
+        ep_dm(co["owner"], f"🏢 {g.name}: 「{co['name']}」に {m.display_name} さんが {amount:,} 出資しました。")
     return f"✅ 「{co['name']}」に {eco_fmt(g.id, amount)} 出資しました。配当は時間あたり約{EP_CO_INV_RATE * 100:.1f}%(景気で上下・不祥事で出資額が3割減るリスクあり)"
 
 
@@ -14467,7 +15119,6 @@ async def _ep_b2():
 
 # ───────────── スラッシュコマンド ─────────────
 
-market_group = app_commands.Group(name="market", description="アイテムの個人間売買(フリマ)とオークション", guild_only=True)
 lend_group = app_commands.Group(name="lend", description="ユーザー同士の貸し借り", guild_only=True)
 company_group = app_commands.Group(name="company", description="会社を作って収益を得る・出資する", guild_only=True)
 
@@ -15127,50 +15778,99 @@ def levels_install() -> None:
 
 
 # ══════════════ YouTube 音楽再生 ══════════════
-MUSIC_YDL = {"format": "bestaudio[protocol^=http]/bestaudio/best", "noplaylist": True, "quiet": True, "no_warnings": True, "default_search": "ytsearch"}
-MUSIC_FF = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -user_agent \"" + BROWSER_UA + "\"", "options": "-vn"}
-music_players: dict = {}
-_music_updated = False
+music_players = {}
+_media_jobs = set()
+_lookup_slots = asyncio.Semaphore(3)
+_media_pending = set()
+_media_processes = set()
 
+def _video_page(vid):
+    if not isinstance(vid,str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}",vid):
+        raise ValueError("invalid video")
+    return "https://www.youtube.com/watch?v=" + vid
 
-def _music_opts(extra: dict) -> dict:
-    o = dict(MUSIC_YDL)
-    ck = os.environ.get("YT_COOKIES") or "cookies.txt"
-    if os.path.isfile(ck):
-        o["cookiefile"] = ck
-    o["extractor_args"] = {"youtube": extra}
-    return o
+def _music_query(q):
+    if not isinstance(q,str) or not 1<=len(q)<=200 or not q.isprintable() or not q.strip():
+        raise ValueError
+    q = q.strip()
+    if re.match(r"^(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be)/",q,re.I):
+        q = "https://"+q
+    u = urlsplit(q)
+    if not u.scheme and not u.netloc:
+        return "ytsearch1:"+q
+    if u.scheme!="https":
+        raise ValueError
+    if u.netloc.lower()=="youtu.be":
+        return _video_page(u.path[1:])
+    if u.netloc.lower() in ("www.youtube.com","youtube.com","music.youtube.com","m.youtube.com"):
+        if u.path=="/watch":
+            ids=parse_qs(u.query,keep_blank_values=True,max_num_fields=32).get("v",[])
+            if len(ids)==1:
+                return _video_page(ids[0])
+        if u.path.startswith(("/shorts/","/live/")):
+            return _video_page(u.path.split("/",2)[-1])
+    raise ValueError
 
+def _media_environment():
+    return {k:os.environ[k] for k in ("PATH","SYSTEMROOT","WINDIR","TEMP","TMP","LANG","LC_ALL",
+            "SSL_CERT_FILE","SSL_CERT_DIR","HTTPS_PROXY","https_proxy") if k in os.environ}
 
-def _music_fetch(q: str) -> dict:
-    import yt_dlp
-    ck = os.path.isfile(os.environ.get("YT_COOKIES") or "cookies.txt")
-    # DRM/ボット判定を避けるため、クライアントを順番に試す(Cookie有りならandroid系は使えない)
-    sets = ([["tv", "web_safari"], ["mweb", "tv_simply"]] if ck else
-            [["android_vr"], ["tv"], ["tv_simply"], ["web_safari"], ["mweb"]])
-    err = None
-    for cl in sets:
+def _media_cmd():
+    args=[sys.executable,"-I","-m","yt_dlp","--ignore-config","--no-cache-dir","--quiet",
+          "--no-warnings","--no-playlist","--socket-timeout","8","--retries","1",
+          "--extractor-retries","1","--use-extractors","youtube,youtube:search,youtube:tab"]
+    ck=os.getenv("YT_COOKIES")
+    if ck and os.path.isfile(ck):
+        args+=["--cookies",os.path.abspath(ck)]
+    return args
+
+async def _lookup(q,seen=None):
+    query = _music_query(q) if seen is None else "ytsearch5:"+str(q)[:160]
+    async with asyncio.timeout(30), _lookup_slots:
+        task=asyncio.current_task()
+        _media_jobs.add(task)
+        proc=None
         try:
-            with yt_dlp.YoutubeDL(_music_opts({"player_client": cl})) as y:
-                i = y.extract_info(q, download=False)
-                if "entries" in i:
-                    i = next((e for e in i["entries"] if e), None)
-            if not i or not i.get("url"):
-                raise ValueError("見つかりませんでした")
-            return {"id": i["id"], "title": i.get("title") or "?", "url": i["url"],
-                    "page": i.get("webpage_url") or f"https://www.youtube.com/watch?v={i['id']}",
-                    "dur": int(i.get("duration") or 0), "thumb": i.get("thumbnail"), "ts": time.time(), "hdr": {}, "cl": cl}
-        except Exception as e:
-            err = e
-    raise err
+            proc=await asyncio.create_subprocess_exec(*_media_cmd(),"--flat-playlist","--print",
+                "%(.{id,title,duration,extractor_key,ie_key})j","--",query,
+                stdin=subprocess.DEVNULL,stdout=asyncio.subprocess.PIPE,stderr=subprocess.DEVNULL,
+                env=_media_environment(),limit=32768)
+            for _ in range(5):
+                line=await proc.stdout.readline()
+                if not line:
+                    break
+                entry=json.loads(line)
+                if (entry.get("ie_key") or entry.get("extractor_key"))!="Youtube":
+                    continue
+                vid=entry.get("id")
+                page=_video_page(vid)
+                if seen is not None and vid in seen:
+                    continue
+                title=discord.utils.escape_markdown(str(entry.get("title") or "?")[:120])
+                return dict(id=vid,page=page,dur=max(0,int(entry.get("duration") or 0)),
+                            title=discord.utils.escape_mentions(title)[:245],thumb=None)
+            raise ValueError
+        finally:
+            if proc:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                await proc.wait()
+            _media_jobs.discard(task)
 
-
-def _music_related(title: str, seen: set):
-    import yt_dlp
-    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True}) as y:
-        r = y.extract_info(f"ytsearch8:{title}", download=False)
-    return next((e["id"] for e in r.get("entries", []) if e and e.get("id") not in seen), None)
-
+async def _reap(player,proc):
+    if proc is None or proc not in _media_processes:
+        return
+    _media_processes.discard(proc)
+    if getattr(player,"yp",None) is proc:
+        player.yp=None
+    if proc.poll() is None:
+        proc.kill()
+    await asyncio.to_thread(proc.wait)
+    if proc.stdout:
+        await asyncio.to_thread(proc.stdout.close)
 
 def _mt(s: float) -> str:
     s = int(s)
@@ -15185,7 +15885,7 @@ class MusicPlayer:
         self.loop = self.auto = self.paused = self.dead = self.skip = False
         self.started = 0.0
         self.pt = 0.0
-        self.seen: set = set()
+        self.seen = deque(maxlen=100)
         self.lock = asyncio.Lock()
 
     def pos(self) -> float:
@@ -15227,7 +15927,7 @@ class MusicView(discord.ui.View):
 
     async def interaction_check(self, it: discord.Interaction) -> bool:
         u = it.user
-        if self.p.vc.is_connected() and getattr(getattr(u, "voice", None), "channel", None) == self.p.vc.channel:
+        if not self.p.dead and music_players.get(it.guild_id) is self.p and self.p.vc.is_connected() and getattr(getattr(u, "voice", None), "channel", None) == self.p.vc.channel:
             return True
         await it.response.send_message("同じボイスチャンネルに入ってから操作してください。", ephemeral=True)
         return False
@@ -15245,6 +15945,8 @@ class MusicView(discord.ui.View):
 
     async def b_skip(self, it):
         self.p.skip = True
+        if getattr(self.p,"yp",None) and self.p.yp.poll() is None:
+            self.p.yp.kill()
         self.p.vc.stop()
         await it.response.defer()
 
@@ -15266,111 +15968,127 @@ class MusicView(discord.ui.View):
         await it.response.send_message(t[:1900], ephemeral=True)
 
 
-async def music_end(p: MusicPlayer) -> None:
-    p.dead = True
+class _MediaPCM(discord.FFmpegPCMAudio):
+    def _spawn_process(self,args,**kw):
+        kw.update(env=_media_environment(),stderr=subprocess.DEVNULL)
+        return super()._spawn_process(args,**kw)
+
+async def music_end(p):
+    if p.dead:
+        return
+    p.dead=True
     p.q.clear()
-    music_players.pop(p.vc.guild.id, None)
+    gid=p.vc.guild.id
+    p.timer.cancel() if getattr(p,"timer",None) else None
     try:
-        await p.vc.disconnect()
+        if music_players.get(gid) is p:
+            p.vc.stop()
+            await p.vc.disconnect(force=True)
     except Exception:
+        log.warning("VC終了失敗 guild=%s",gid)
+    finally:
+        await _reap(p,getattr(p,"yp",None))
+        if music_players.get(gid) is p:
+            music_players.pop(gid,None)
+        if p.msg:
+            try:
+                await p.msg.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+async def _after_song(p,proc,err):
+    if getattr(p,"yp",None) is not proc:
+        return
+    await _reap(p,proc)
+    if p.dead:
+        return
+    failed = err is not None or (time.time()-p.started < 2 and not p.skip)
+    if failed:
+        p.skip=True
+        p.auto=False
+        await _music_note(p,"再生できませんでした。次の曲を確認します。")
+    await music_next(p)
+
+async def _music_note(p,text):
+    try:
+        await p.ch.send(text,allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
         pass
 
-
-async def music_start(p: MusicPlayer, item: dict, resend: bool = True) -> None:
-    if time.time() - item["ts"] > 600:
-        try:
-            n = await run_heavy(_music_fetch, item["page"])
-            item.update(url=n["url"], ts=n["ts"], hdr=n["hdr"])
-        except Exception:
-            return await music_next(p)
-    p.cur, p.paused, p.skip = item, False, False
-    p.seen.add(item["id"])
-    p.started = time.time()
-    loop = asyncio.get_running_loop()
-
-    t0 = time.time()
-
-    async def _fail(msg):
-        p.dead = True
-        try:
-            await p.ch.send(f"⚠️ 再生に失敗したため退出しました: {msg[:300]}")
-        except Exception:
-            pass
-        await music_end(p)
-
-    def _after(err):
-        if p.dead:
-            return
-        if err or (time.time() - t0 < 2 and not p.skip):
-            print(f"[music] 再生エラー: {err!r}")
-            asyncio.run_coroutine_threadsafe(_fail(f"{err or 'ffmpegが即時終了しました(ffmpeg未導入/URL無効の可能性)'}"), loop)
-            return
-        asyncio.run_coroutine_threadsafe(music_next(p), loop)
-
-    if not shutil.which("ffmpeg"):
-        return await _fail("ffmpeg が見つかりません。サーバーに ffmpeg を導入してください。")
+async def music_start(p,item,resend=True):
+    # Single caller per guild under p.lock. The CLI always refreshes using the video ID.
+    if p.dead or music_players.get(p.vc.guild.id) is not p:
+        return
+    proc=source=None
+    loop=asyncio.get_running_loop()
     try:
-        ck = os.environ.get("YT_COOKIES") or "cookies.txt"
-        cmd = [sys.executable, "-m", "yt_dlp", "-q", "--no-warnings", "--no-playlist", "-f", "bestaudio/best",
-               "--extractor-args", "youtube:player_client=" + ",".join(item.get("cl") or ["tv", "web_safari"]), "-o", "-"]
-        if os.path.isfile(ck):
-            cmd += ["--cookies", ck]
-        yp = subprocess.Popen(cmd + [item["page"]], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        p.yp = yp
-        p.vc.play(discord.FFmpegPCMAudio(yp.stdout, pipe=True, options="-vn"), after=lambda e, _a=_after, _y=yp: (_y.kill(), _a(e)))
-    except Exception as e:
-        return await _fail(str(e))
-    if p.msg and not resend:
-        try:
-            await p.msg.edit(embed=p.embed(), view=MusicView(p))
-            return
-        except Exception:
-            pass
-    if p.msg:
-        try:
-            await p.msg.delete()
-        except Exception:
-            pass
-    p.msg = await p.ch.send(embed=p.embed(), view=MusicView(p))
+        if len(_media_processes)>=12:
+            raise RuntimeError
+        proc=subprocess.Popen(_media_cmd()+["-f","bestaudio/best","-o","-","--",_video_page(item["id"])],
+                stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=_media_environment())
+        _media_processes.add(proc)
+        p.yp=proc
+        source=_MediaPCM(proc.stdout,pipe=True,before_options="-protocol_whitelist pipe",
+                                     options="-vn")
+        p.cur,p.paused,p.skip=item,False,False
+        p.seen.append(item["id"])
+        p.started=time.time()
+        def done(err):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(lambda:asyncio.create_task(_after_song(p,proc,err)))
+        p.vc.play(source,after=done)
+        def limit():
+            if getattr(p,"yp",None) is proc and not p.dead:
+                p.skip=True
+                p.vc.stop()
+                if proc.poll() is None:
+                    proc.kill()
+        if getattr(p,"timer",None):
+            p.timer.cancel()
+        p.timer=loop.call_later(7200,limit)
+    except Exception:
+        await _reap(p,proc)
+        if source:
+            source.cleanup()
+        await music_end(p)
+        return await _music_note(p,"再生を開始できませんでした。音声環境を確認してください。")
+    try:
+        if p.msg and not resend:
+            await p.msg.edit(embed=p.embed(),view=MusicView(p))
+        else:
+            if p.msg:
+                try:
+                    await p.msg.delete()
+                except discord.HTTPException:
+                    pass
+            p.msg=await p.ch.send(embed=p.embed(),view=MusicView(p))
+    except discord.HTTPException:
+        log.warning("再生パネル更新失敗 guild=%s",p.vc.guild.id)
 
-
-async def music_next(p: MusicPlayer) -> None:
+async def music_next(p):
     async with p.lock:
         if p.dead:
             return
-        last = p.cur
-        if last and p.loop and not p.skip:
-            return await music_start(p, last, resend=False)
+        if p.cur and p.loop and not p.skip:
+            return await music_start(p,p.cur,False)
         if p.q:
-            return await music_start(p, p.q.popleft())
-        if p.auto and last:
+            return await music_start(p,p.q.popleft())
+        if p.auto and p.cur:
             try:
-                vid = await run_heavy(_music_related, last["title"], p.seen)
-                if vid:
-                    n = await run_heavy(_music_fetch, f"https://www.youtube.com/watch?v={vid}")
-                    n["req"] = "自動再生"
-                    return await music_start(p, n)
+                track=await _lookup(p.cur["title"],p.seen)
+                track["req"]="自動再生"
             except Exception:
-                pass
-        p.cur = None
-        if p.msg:
-            try:
-                await p.msg.edit(content="✅ 再生が終わりました。", embed=None, view=None)
-            except Exception:
-                pass
+                track=None
+            if track:
+                return await music_start(p,track)
+        p.cur=None
         await music_end(p)
-
-
-def _music_update() -> None:
-    try:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-U", "--quiet", "yt-dlp"], timeout=120)
-    except Exception:
-        pass
-
-
 @tasks.loop(seconds=10)
 async def music_tick():
     for p in list(music_players.values()):
+        if not p.vc.is_connected():
+            await music_end(p)
+            continue
         if p.cur and p.msg and not p.paused and not p.dead:
             try:
                 await p.msg.edit(embed=p.embed())
@@ -15384,60 +16102,55 @@ async def music_tick():
 @app_commands.describe(query="YouTubeのURLまたは検索ワード")
 @app_commands.guild_only()
 async def music_play(it: discord.Interaction, query: str):
-    vs = getattr(it.user, "voice", None)
-    if not vs or not vs.channel:
-        return await it.response.send_message("先にボイスチャンネルに参加してください。", ephemeral=True)
-    await it.response.defer()
-    global _music_updated
-    if not _music_updated:
-        _music_updated = True
-        await run_heavy(_music_update)
+    if os.getenv("AZQ_ENABLE_PLAY")!="1":
+        return await it.response.send_message("音楽再生は停止中です。",ephemeral=True)
+    vs=getattr(it.user,"voice",None)
+    ch=getattr(vs,"channel",None)
+    if not ch:
+        return await it.response.send_message("先にVCに参加してください。",ephemeral=True)
+    gid=it.guild_id
+    key=(gid,it.user.id)
+    vc=it.guild.voice_client
+    p=music_players.get(gid)
+    if vc and vc.channel!=ch:
+        return await it.response.send_message("再生中のVCに参加してください。",ephemeral=True)
+    if (key in _media_pending or len(_media_pending)>=24 or sum(k[0]==gid for k in _media_pending)>=3
+            or (p and len(p.q)>=25)):
+        return await it.response.send_message("曲の受付が混み合っています。",ephemeral=True)
+    _media_pending.add(key)
     try:
-        item = await run_heavy(_music_fetch, query)
-    except ModuleNotFoundError:
-        return await it.followup.send("yt-dlp が未導入です。Botを再起動してください。")
-    except Exception as e:
-        return await it.followup.send(f"取得に失敗しました: {str(e)[:150]}")
-    item["req"] = it.user.mention
-    p = music_players.get(it.guild_id)
-    if not p or p.dead or not p.vc.is_connected():
+        await it.response.defer()
         try:
-            vc = it.guild.voice_client or await vs.channel.connect()
-        except Exception as e:
-            return await it.followup.send(f"接続に失敗しました(PyNaCl/ffmpegを確認): {str(e)[:120]}")
-        p = music_players[it.guild_id] = MusicPlayer(vc, it.channel)
-    if not music_tick.is_running():
-        music_tick.start()
-    if p.cur:
-        p.q.append(item)
-        return await it.followup.send(f"➕ キューに追加: **{item['title']}**")
-    await it.followup.send(f"▶ {item['title']}")
-    await music_start(p, item)
-
-
-async def _voicetest_run(guild, vs, send):
-    logging.getLogger("discord.voice_state").setLevel(logging.DEBUG)
-    logging.getLogger("discord.player").setLevel(logging.DEBUG)
-    logging.getLogger("discord.gateway").setLevel(logging.DEBUG)
-    try:
-        vc = guild.voice_client or await vs.channel.connect()
-        done = asyncio.Event()
-        lp = asyncio.get_running_loop()
-        vc.play(discord.FFmpegPCMAudio("sine=frequency=440:duration=4", before_options="-f lavfi", options="-vn"),
-                after=lambda e: lp.call_soon_threadsafe(done.set))
-        await asyncio.sleep(1.5)
-        st = getattr(vc, "_connection", None)
-        await send(f"🔊 4秒間ピー音を送信中…(opus={discord.opus.is_loaded()}, mode={getattr(vc, 'mode', '?')}, "
-                   f"dave_ver={getattr(st, 'dave_protocol_version', '?')}, dave_ready={getattr(getattr(st, 'dave_session', None), 'ready', None)}, "
-                   f"can_encrypt={getattr(st, 'can_encrypt', '?')}, downgraded={getattr(st, 'dave_downgraded', '?')}, "
-                   f"ep={getattr(vc, 'endpoint', '?')}, latency={getattr(vc, 'latency', 0)*1000:.0f}ms, ws={vc.is_connected()})")
-        await asyncio.wait_for(done.wait(), 15)
-    except Exception as e:
-        await send(f"❌ {type(e).__name__}: {str(e)[:200]}")
+            item=await _lookup(query)
+        except Exception:
+            return await it.followup.send("動画を取得できません。YouTubeのURLまたは検索語を確認してください。",ephemeral=True)
+        item["req"]=it.user.mention
+        async with _lock_for("player",gid):
+            p=music_players.get(gid)
+            vc=it.guild.voice_client
+            if getattr(it.user.voice,"channel",None)!=ch or (vc and vc.channel!=ch) or (p and p.dead):
+                return await it.followup.send("VCの状態が変わりました。",ephemeral=True)
+            if not p:
+                try:
+                    vc=vc or await ch.connect(timeout=15)
+                except Exception:
+                    return await it.followup.send("接続できませんでした。",ephemeral=True)
+                p=music_players[gid]=MusicPlayer(vc,it.channel)
+            if not music_tick.is_running():
+                music_tick.start()
+            async with p.lock:
+                if (p.dead or len(p.q)>=25 or getattr(it.user.voice,"channel",None)!=p.vc.channel
+                        or music_players.get(gid) is not p or not p.vc.is_connected()):
+                    return await it.followup.send("現在は追加できません。",ephemeral=True)
+                if p.cur:
+                    p.q.append(item)
+                    result="キューに追加"
+                else:
+                    await music_start(p,item)
+                    result="再生できません" if p.dead else "再生開始"
+        await it.followup.send(result+" · "+item["title"],allowed_mentions=discord.AllowedMentions.none())
     finally:
-        if guild.voice_client and guild.id not in music_players:
-            await guild.voice_client.disconnect()
-
+        _media_pending.discard(key)
 
 def add_dashboard_routes(app: web.Application) -> None:
     for path in ("/", "/web", "/dashboard"):
@@ -15483,7 +16196,7 @@ async def web_cmd(interaction: discord.Interaction):
         view=v, ephemeral=True)
 
 
-@bot.tree.command(name="economyweb", description="経済専用の画面(株の取引・ギャンブル・閲覧)をブラウザで開きます。設定不要・誰でも使えます")
+@bot.tree.command(name="economyweb", description="経済専用の画面(株の取引・ギャンブル・閲覧)をブラウザで開きます。メンバー専用。")
 @app_commands.guild_only()
 @lg_guard
 async def economyweb_cmd(interaction: discord.Interaction):
@@ -15494,8 +16207,7 @@ async def economyweb_cmd(interaction: discord.Interaction):
     url = _eco_url(g.id, interaction.user.id)
     if not url:
         return await interaction.response.send_message(
-            "⚠️ 公開URLが分からないため、リンクを作れませんでした。BOTの管理者が環境変数 `WEB_URL` を設定すると、どこからでも開けるURLが作れます。"
-            f"(サーバーのローカルからなら `http://サーバーのIP:{PORT or 8080}/eco` でも開けます)", ephemeral=True)
+            "HTTPSの公開URLが未設定か、一時的に混雑しています。", ephemeral=True)
     v = discord.ui.View()
     v.add_item(discord.ui.Button(label="経済ターミナルを開く", emoji="📈", style=discord.ButtonStyle.link, url=url))
     extra = ""
@@ -15503,11 +16215,10 @@ async def economyweb_cmd(interaction: discord.Interaction):
         v.add_item(discord.ui.Button(label="設定ダッシュボード(管理者)", emoji="⚙️", style=discord.ButtonStyle.link, url=dash_url(g.id) + "&tab=eco"))
         extra = "\n・⚙️ 設定ダッシュボード: サーバー管理者用(経済の設定・所持金の操作)"
     await interaction.response.send_message(
-        "📈 経済専用の画面を開きます。**追加の設定は不要**で、誰でも使えます。\n"
+        "📈 経済専用の画面を開きます。開いた端末だけでご利用ください。\n"
         "・タブで切り替え: 市場 / 取引 / 資産 / ギャンブル / ショップ\n"
         "・株の売買・コインフリップ・ルーレット・ブラックジャック・借金の返済・ショップ購入が、ブラウザから自分のアカウントでできます\n"
-        "・市場の閲覧なら、ログインなしでも `/(公開URL)/eco` を開くだけで見られます\n"
-        "・🔒 このリンクはあなた専用(12時間有効)。再発行はもう一度このコマンドを"
+        "・本人専用のリンクは5分以内に1回だけ利用できます。ログインは30分間有効です。"
         + extra, view=v, ephemeral=True)
 
 
@@ -15563,6 +16274,9 @@ async def _send_eco_web_hint(interaction: discord.Interaction, url: str) -> None
 
 
 def _start_hint(coro) -> None:
+    if len(_hint_tasks)>=100:
+        coro.close()
+        return
     t = asyncio.create_task(coro)
     _hint_tasks.add(t)
     t.add_done_callback(_hint_tasks.discard)
@@ -15573,6 +16287,8 @@ async def _web_hint_check(interaction: discord.Interaction) -> bool:
     1) /web推奨 … /web を使える人(サーバー管理者・役職あり)に最初の一回  2) /economyweb … 経済コマンドを使った人に一回(1)と同時には出さない)
     コマンド自体は通常どおり実行する"""
     try:
+        if interaction.type is discord.InteractionType.autocomplete:
+            return True
         cmd = interaction.command
         root = getattr(cmd, "root_parent", None) or cmd
         user = interaction.user
@@ -15750,7 +16466,7 @@ async def cfg_welcome_image(interaction: discord.Interaction):
 @config_group.command(name="autorole", description="参加時に自動付与するロールを設定(省略で解除)")
 @app_commands.checks.has_permissions(administrator=True)
 async def cfg_autorole(interaction: discord.Interaction, role: Optional[discord.Role] = None):
-    if role and (role >= interaction.guild.me.top_role or role.managed or role.is_default()):
+    if role and not _safe_auto(interaction.guild, role, interaction.user):
         return await interaction.response.send_message("❌ BOTがそのロールを付与できません(ロール順位を確認してください)。", ephemeral=True)
     store.get(interaction.guild.id)["autorole"] = role.id if role else None
     store.save()
@@ -15811,7 +16527,7 @@ async def cfg_isolate_role(interaction: discord.Interaction, role: Optional[disc
         try:
             role = await g.create_role(name="隔離", reason="AZQ BOT 隔離ロール")
         except discord.HTTPException as e:
-            return await interaction.followup.send(f"❌ ロールを作れませんでした: {e}", ephemeral=True)
+            return await interaction.followup.send("ロール作成に失敗しました。",ephemeral=True)
         ow = discord.PermissionOverwrite(send_messages=False, add_reactions=False, speak=False, create_public_threads=False,
                                          create_private_threads=False, send_messages_in_threads=False)
         n = 0
@@ -15825,6 +16541,8 @@ async def cfg_isolate_role(interaction: discord.Interaction, role: Optional[disc
         store.save()
         return await interaction.followup.send(f"✅ {role.mention} を作成し、{n}個のチャンネルで発言不可にしました。\n"
                                                "⚠️ BOTのロールを隔離ロールより上に置いてください。", ephemeral=True)
+    if role and not _safe_auto(g, role, interaction.user):
+        return await _eph(interaction, "隔離用に使えないロールです。")
     am["isolate_role"] = role.id if role else None
     store.save()
     await interaction.response.send_message(f"✅ 隔離ロール: {role.mention if role else '解除'}\n(BOTのロールがこれより上にある必要があります)",
@@ -15917,56 +16635,26 @@ async def cfg_show(interaction: discord.Interaction):
     )
     await interaction.response.send_message(embed=e, ephemeral=True)
 
-def _describe_pid(pid: str) -> str:
-    """ロックを握っているプロセスの正体(起動元のサービス名・コマンド)を調べる(Linuxのみ)"""
-    info = []
-    try:
-        with open(f"/proc/{pid}/cgroup", encoding="utf-8") as f:
-            cg = f.read().strip().splitlines()[-1]
-        info.append(f"起動元: {cg.split(':', 2)[-1]}")
-    except OSError:
-        pass
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            info.append("コマンド: " + f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip())
-    except OSError:
-        pass
-    return " / ".join(info)
 
-
-def _single_instance_lock():
-    """同じデータフォルダで BOT を2つ同時に起動しない(二重応答・設定の上書きを防ぐ)。Linux/Macのみ有効。"""
-    try:
-        import fcntl
-    except ImportError:
-        return None
-    fh = open(os.path.join(DATA_DIR, "bot.lock"), "a+")
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        fh.seek(0)
-        pid = fh.read().strip()
-        detail = _describe_pid(pid) if pid.isdigit() else ""
-        raise SystemExit(
-            "すでに別のプロセスでこのBOTが起動しています。二重起動を防ぐため終了します。\n"
-            f"先に動いているプロセス: PID {pid or '不明'}" + (f"\n{detail}" if detail else "") + "\n"
-            "(止め方: systemd のサービスなら systemctl stop <サービス名> / 手動起動なら kill <PID>)")
-    fh.seek(0)
-    fh.truncate()
-    fh.write(str(os.getpid()))
-    fh.flush()
-    return fh
 
 
 if __name__ == "__main__":
     if not TOKEN or TOKEN == "YOUR-TOKEN":
         raise SystemExit("トークンが設定されていません。環境変数 DISCORD_TOKEN(または bot.py 上部の TOKEN)にBOTトークンを設定してください。")
-    _lock = _single_instance_lock()
 
-    def _on_sigterm(signum, frame):
-        raise SystemExit(0)
+    async def _serve():
+        async with bot:
+            loop = asyncio.get_running_loop()
+            runner = asyncio.create_task(bot.start(TOKEN))
+            try:
+                loop.add_signal_handler(signal.SIGTERM, runner.cancel)
+            except (NotImplementedError, RuntimeError):
+                pass
+            try:
+                await runner
+            except asyncio.CancelledError:
+                pass
     try:
-        signal.signal(signal.SIGTERM, _on_sigterm)
-    except (ValueError, AttributeError):
+        asyncio.run(_serve())
+    except KeyboardInterrupt:
         pass
-    bot.run(TOKEN, log_handler=None)
