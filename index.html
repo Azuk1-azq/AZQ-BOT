@@ -68,7 +68,7 @@
 <div class="emb"><h4>ロールパネル</h4><p>ボタンを押してロールを付与・解除できます。</p><div class="dbtns"><span class="db ok">ゲーム</span><span class="db">お知らせ</span><span class="db">イラスト</span></div></div></div></div><figcaption>Fig 4 — ロールパネルのイメージ(ロール名は例)</figcaption></figure>
 </div>
 <div class="fb">
-<div><h3>レベルとランキング</h3><p>発言するとXPが貯まり、レベルが上がるとチャンネルでお知らせします。<code>/rank</code> でランクカード、<code>/leaderboard</code> でサーバーのランキングを見られます。XPの追加・削除・設定・移行は、管理者が行えます。</p>
+<div><h3>レベルとランキング</h3><p>発言するとXPが貯まり、レベルが上がるとチャンネルでお知らせします。<code>/rank</code> でランクカード、<code>/ranking</code> でサーバーのランキングを見られます。XPの追加・削除・設定・移行は、管理者が行えます。</p>
 <div class="chips"><span>ランクカード</span><span>レベル・メッセージ数のランキング</span><span>レベルアップ通知</span><span>獲得XP・間隔を調整</span><span>XP・レベル・ステータスの管理</span></div></div>
 <figure class="vis"><div class="dc"><div><div class="who">AZQ BOT<span class="tag">BOT</span></div>
 <div class="emb"><h4> レベルランキング</h4><p> ユーザーA — Lv.12 (7,412 XP)<br/> ユーザーB — Lv.9 (3,980 XP)<br/> ユーザーC — Lv.7 (2,540 XP)</p></div></div></div><figcaption>Fig 5 — ランキングのイメージ(名前と数値は例)</figcaption></figure>
@@ -120,7 +120,7 @@
 <button class="ci" data-copy="/avatar" data-role="all-user" type="button"><code>/avatar</code><span>アイコンを表示</span><em>誰でも</em></button>
 <button class="ci" data-copy="/help" data-role="all-user" type="button"><code>/help</code><span>コマンド一覧を確認</span><em>誰でも</em></button>
 <button class="ci" data-copy="/rank" data-role="all-user" type="button"><code>/rank</code><span>ランクカードを表示(他の人も指定可)</span><em>誰でも</em></button>
-<button class="ci" data-copy="/leaderboard" data-role="all-user" type="button"><code>/leaderboard</code><span>レベル・メッセージ数のランキングを表示</span><em>誰でも</em></button>
+<button class="ci" data-copy="/ranking" data-role="all-user" type="button"><code>/ranking</code><span>レベル・メッセージ数のランキングを表示</span><em>誰でも</em></button>
 <button class="ci" data-copy="/ticket close" data-role="all-user" type="button"><code>/ticket close</code><span>チケットをクローズ(作成者・スタッフも可)</span><em>誰でも</em></button>
 <button class="ci" data-copy="/economyinfo" data-role="all-user" type="button"><code>/economyinfo</code><span>経済機能のすべてを一覧表示</span><em>誰でも</em></button>
 <button class="ci" data-copy="/balance" data-role="all-user" type="button"><code>/balance</code><span>所持金の残高を表示</span><em>誰でも</em></button>
@@ -235,7 +235,7 @@
 <details><summary>メンテナンスなどのお知らせはどこで見られますか?</summary><p>メンテナンス・障害・アップデートのお知らせは、<a href="https://discord.gg/tAKTK9MYdc" rel="noopener" target="_blank">サポートサーバー</a>でのみ配信しています。参加していないとお知らせを受け取れないので、導入後は参加をおすすめします。</p></details>
 <details><summary>ロールの順位はなぜ大切ですか?</summary><p>Discordの仕様で、BOTは自分より上位のロールを持つメンバーを操作できません。キック・BAN・タイムアウト・ロール付与が失敗するときは、まずBOTのロール位置を確認してください。</p></details>
 <details><summary>荒らし対策を止めたい、または調整したいときは?</summary><p><code>/config automod_set</code> で検知の厳しさを変更でき、enabled を 0 にすると無効化できます。管理者・メッセージ管理権限を持つ人は検知の対象外です。</p></details>
-<details><summary>コマンドは誰でも使えますか?</summary><p>kick・ban・warn などのモデレーション系と、認証・チケットの設定は管理者のみです。/kaso /nounai /meigen /ousama /ping /userinfo /rank /leaderboard などは誰でも使えます。レベルのXPの変更・取り込み(/level /xp /stats)は、「サーバーの管理」権限を持つ人だけです。チケット内の /ticket close は作成者とスタッフも使えますが、/ticket delete は管理者のみです。</p></details>
+<details><summary>コマンドは誰でも使えますか?</summary><p>kick・ban・warn などのモデレーション系と、認証・チケットの設定は管理者のみです。/kaso /nounai /meigen /ousama /ping /userinfo /rank /ranking などは誰でも使えます。レベルのXPの変更・取り込み(/level /xp /stats)は、「サーバーの管理」権限を持つ人だけです。チケット内の /ticket close は作成者とスタッフも使えますが、/ticket delete は管理者のみです。</p></details>
 <details><summary>チケットは誰が閉じて、誰が削除できますか?</summary><p>クローズは、チケットを作った本人・スタッフロールのメンバー・管理者ができます。クローズすると記録が保存され、チャンネルは閲覧のみになります。チャンネルの削除は管理者だけが行えます(クローズ済みのチケットに付く「削除」ボタン、または /ticket delete)。</p></details>
 <details><summary>自分のアイコンを名言画像に使われたくありません</summary><p>他の人があなたのアイコン・名前で名言画像を作ろうとすると、BOTからあなたにDMが届き、ボタンで「許可する」「許可しない」を選べます。選ぶまでは作成されません。あとから <code>/meigenprivacy</code> でも変更できます。サーバー管理者は <code>/config meigen</code> で、そのサーバー全体の名言画像をOFFにできます。</p></details>
 <details><summary>ロールパネルは誰でも作れますか?</summary><p>パネルの作成・編集は管理者のみです。メンバーはパネルのボタンを押してロールを付与・解除できます。管理者権限などの危険な権限を持つロールはパネルに設定できず、メンバー認証を終えていない人は利用できません。BOTのロールが対象ロールより下にあると付与に失敗するので、ロール順位を確認してください。</p></details>
