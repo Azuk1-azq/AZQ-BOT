@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MEE6・Amariからレベルを移行する手順｜AZQ BOT（Azqbot）</title>
+<meta name="description" content="MEE6・Amari・LurkrなどのDiscord Botから、メンバーのレベルとXPをAZQ BOT（Azqbot）へ移行する手順。取り込み前の確認、上書きの選び方、元に戻す方法、エラーの対処を説明します。">
+<link rel="canonical" href="https://sys.azuk1.com/level-migration/">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="AZQ BOT">
+<meta property="og:title" content="MEE6・Amariからレベルを移行する手順｜AZQ BOT（Azqbot）">
+<meta property="og:description" content="MEE6・Amari・LurkrなどのDiscord Botから、メンバーのレベルとXPをAZQ BOT（Azqbot）へ移行する手順。取り込み前の確認、上書きの選び方、元に戻す方法、エラーの対処を説明します。">
+<meta property="og:url" content="https://sys.azuk1.com/level-migration/">
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../feature.css">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "AZQ BOT", "item": "https://sys.azuk1.com/"}, {"@type": "ListItem", "position": 2, "name": "レベル移行", "item": "https://sys.azuk1.com/level-migration/"}]}</script>
+</head>
+<body class="fp">
+<header class="top"><nav class="nav"><a class="logo" href="../">AZQ BOT</a>
+<div class="links"><a href="../verification/">メンバー認証</a><a href="../anti-raid/">荒らし対策</a><a href="../level-migration/">レベル移行</a><a class="opt" href="../#commands">コマンド</a><a class="opt" href="../#faq">FAQ</a><a class="opt" href="https://discord.gg/tAKTK9MYdc" rel="noopener" target="_blank">サポート</a><a class="btn alt opt" href="https://discord.com/oauth2/authorize?client_id=1556124525459013713&amp;permissions=1099780189206&amp;integration_type=0&amp;scope=bot+applications.commands">サーバーに導入する</a></div></nav></header>
+<main class="wrap">
+<div class="crumb"><a href="../">AZQ BOT</a> › レベル移行</div>
+<div class="hero"><div>
+<h1><span>MEE6・Amariの</span><span>レベルを、</span><span>そのまま引き継ぐ</span></h1>
+<p class="lead">AZQ BOT（Azqbot）は、ほかのDiscord BotからメンバーのXPとメッセージ数を取り込めます。取り込む前に内容を確認でき、取り込んだあとも元に戻せます。</p>
+<div class="btns"><a class="btn" href="https://discord.com/oauth2/authorize?client_id=1556124525459013713&amp;permissions=1099780189206&amp;integration_type=0&amp;scope=bot+applications.commands">サーバーに導入する</a><a href="#mee6">移行手順を見る</a></div></div>
+<figure class="vis"><div class="dc"><div><div class="who">AZQ BOT<span class="tag">BOT</span></div>
+<div class="emb"><h4>インポートの確認</h4><p>MEE6(自動取得) から 1,240人分 を読み込みました。まだ何も変更していません。</p><div class="dbtns"><span class="db">上書きして取り込む</span><span class="db ok">高い方を採用して取り込む</span><span class="db">キャンセル</span></div></div></div></div><figcaption>取り込み前の確認画面のイメージ（人数は例）</figcaption></figure></div>
+<section>
+<h2>移行元ごとの違い</h2>
+<p>コマンドを使えるのは「サーバー管理」権限を持つ人だけです。Discord上では <code>/level migrate</code> でも手順を確認できます。</p>
+<table><thead><tr><th>移行元</th><th>用意するもの</th><th>レベルの扱い</th></tr></thead><tbody>
+<tr><th>MEE6</th><td data-l="用意するもの">リーダーボードの公開設定</td><td data-l="レベル">計算式が同じなので一致する</td></tr>
+<tr><th>Amari</th><td data-l="用意するもの">Amariの開発者向けAPIキー</td><td data-l="レベル">XPから計算し直すため、変わることがある</td></tr>
+<tr><th>Lurkrなど</th><td data-l="用意するもの">CSVまたはJSONファイル（5MBまで）</td><td data-l="レベル">XPの列があればXPから計算し、なければレベルの列を使う</td></tr>
+</tbody></table>
+</section>
+<section id="mee6">
+<h2>MEE6から移行する</h2>
+<ol class="setup">
+<li><h3>リーダーボードを公開にする</h3><p>MEE6のダッシュボードで、レベルのリーダーボードを公開にします。非公開のままだと取得できません。</p></li>
+<li><h3>取り込みコマンドを実行する</h3><p><code>source</code> で「MEE6(自動取得)」を選びます。APIキーやファイルは要りません。</p><code class="cmdline">/level import source:MEE6(自動取得)</code></li>
+<li><h3>人数と上位5人を確認する</h3><p>この時点では何も変わっていません。問題がなければ、取り込みボタンを押します。ボタンは5分で使えなくなります。</p></li>
+<li><h3>MEE6のレベル機能を止める</h3><p>両方のBotが動いていると、それぞれでXPが貯まり続けます。<code>/ranking</code> で結果を確かめてから、MEE6側を無効にしてください。</p></li>
+</ol>
+</section>
+<section id="amari">
+<h2>Amariから移行する</h2>
+<ol class="setup">
+<li><h3>APIキーを用意する</h3><p>Amariの開発者向けAPIキーが必要です。</p></li>
+<li><h3>キーを付けて実行する</h3><p>結果は実行した本人にだけ表示されます。キーをチャンネルに直接書き込まないでください。</p><code class="cmdline">/level import source:Amari(APIキーで自動取得) api_key:(APIキー)</code></li>
+<li><h3>確認して取り込む</h3><p>上位5人のレベルがAmariの表示と違うときは、計算式の差によるものです。XPの値で見比べてください。</p></li>
+<li><h3>APIキーを再発行する</h3><p>取り込みが終わったら、使ったキーは再発行しておくと安心です。</p></li>
+</ol>
+</section>
+<section id="file">
+<h2>Lurkrやその他のBotから移行する</h2>
+<p>移行元のBotからデータをダウンロードして添付します。Lurkrでは、ダッシュボードの「Danger Zone」にある「Download Leveling Data」から保存できます。</p>
+<code class="cmdline">/level import source:ファイル(Lurkrなど・CSV/JSON) file:(ダウンロードしたファイル)</code>
+<p>書き出し機能がないBotでも、ユーザーIDとレベルを並べたCSVを自分で作れば取り込めます。1行目は列名です。</p>
+<code class="cmdline">id,level<br>123456789012345678,12</code>
+<p>列は <code>id</code> と、<code>xp</code> または <code>level</code> が必要です。<code>messages</code> を足すとメッセージ数も引き継げます。</p>
+</section>
+<section>
+<h2>「上書き」と「高い方を採用」の選び方</h2>
+<table><thead><tr><th>ボタン</th><th>動き</th><th>向いている場面</th></tr></thead><tbody>
+<tr><th>上書き</th><td data-l="動き">取り込むデータの値に置き換える</td><td data-l="向く場面">AZQ BOTを入れたばかりのサーバー</td></tr>
+<tr><th>高い方を採用</th><td data-l="動き">今の値と比べて、大きい方を残す</td><td data-l="向く場面">すでにAZQ BOTでXPが貯まっているサーバー</td></tr>
+</tbody></table>
+<p>どちらも、取り込むデータに含まれない人のXPは変わりません。</p>
+<div class="note"><p>間違えたときは <code>/level undo_import</code> で、直前の取り込みの前に戻せます。取り込んだあとに貯まったXPも一緒に戻るので、早めに確認してください。</p></div>
+</section>
+<section>
+<h2>取り込めないとき</h2>
+<table><thead><tr><th>表示</th><th>原因</th><th>対処</th></tr></thead><tbody>
+<tr><th>非公開です</th><td data-l="原因">MEE6のリーダーボードが非公開</td><td data-l="対処">公開にしてから、もう一度実行する</td></tr>
+<tr><th>導入されていないか、無効です</th><td data-l="原因">MEE6がサーバーにいない、またはレベル機能がオフ</td><td data-l="対処">MEE6を外す前に取り込む</td></tr>
+<tr><th>Amariに拒否されました</th><td data-l="原因">APIキーが違う</td><td data-l="対処">キーを確認して入力し直す</td></tr>
+<tr><th>アクセス制限中です</th><td data-l="原因">移行元への問い合わせが多すぎる</td><td data-l="対処">しばらく待ってから実行する</td></tr>
+<tr><th>データがありません</th><td data-l="原因">ファイルの列名が合っていない</td><td data-l="対処">1行目に <code>id</code> と <code>xp</code>（または <code>level</code>）があるか確認する</td></tr>
+</tbody></table>
+</section>
+<section>
+<h2>よくある質問</h2>
+<details><summary>MEE6を先に外しても大丈夫ですか？</summary><p>先に取り込んでください。MEE6がサーバーにいないと、データを取得できないことがあります。</p></details>
+<details><summary>レベル報酬のロールや通知の設定も移りますか？</summary><p>移りません。取り込むのはXPとメッセージ数だけです。XPの量や通知は、取り込んだあとに <code>/level config</code> で設定してください。</p></details>
+<details><summary>何度でもやり直せますか？</summary><p>やり直せます。続けて実行するときは30秒以上あけてください。戻せるのは直前の1回分だけです。</p></details>
+</section>
+<section>
+<div class="cta"><h2>サーバーに入れて試す</h2>
+<p>無料で使えます。導入前に<a href="../terms.html">利用規約</a>と<a href="../privacy.html">プライバシーポリシー</a>をご確認ください。</p>
+<div class="btns"><a class="btn" href="https://discord.com/oauth2/authorize?client_id=1556124525459013713&amp;permissions=1099780189206&amp;integration_type=0&amp;scope=bot+applications.commands">サーバーに導入する</a><a href="https://discord.gg/tAKTK9MYdc" rel="noopener" target="_blank">サポートサーバーで質問する</a></div></div>
+</section>
+<footer><a href="../">AZQ BOT トップ</a>　<a href="../patchnote/index.html">パッチノート</a>　<a href="https://www.azuk1.com/works/azq-bot">開発ノート</a>　<a href="https://github.com/Azuk1-azq/AZQ-BOT" rel="noopener" target="_blank">GitHub</a><p class="fbot">AZQ BOT は非公式のBotであり、Discord Inc. とは関係ありません。</p></footer>
+</main>
+</body>
+</html>

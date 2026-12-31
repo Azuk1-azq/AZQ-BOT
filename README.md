@@ -31,6 +31,12 @@ if interaction.user.id != 1453953586626166899:,ECO_STOCK_ADMIN_ID = 145395358662
 |  その他 | ウェルカムメッセージ、自動ロール、ログチャンネル、`/userinfo` `/serverinfo` `/avatar` |
 詳しくは公式サイトのコマンドリファレンスを確認するか、/webを使用してください
 
+### 設定ガイド(公式サイト)
+
+- [MEE6・Amariからのレベル移行手順](https://sys.azuk1.com/level-migration/)
+- [メンバー認証の設定とVPN・サブ垢対策](https://sys.azuk1.com/verification/)
+- [荒らし対策の検知基準と設定](https://sys.azuk1.com/anti-raid/)
+
 ---
 プログラムがbot.pyだけの1ファイルの理由は初心者でもホスティングを簡単にするためです。
 
